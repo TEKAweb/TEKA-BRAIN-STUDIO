@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install backend
+        run: pip install -e "backend/[dev]"
+      - name: Secret scan (no credentials in the repo)
+        run: |
+          ! grep -rInE "(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}|BEGIN (RSA|EC|OPENSSH) PRIVATE KEY)" \
+            --exclude-dir=node_modules --exclude-dir=.git .
+      - name: Backend tests (with the real Brain if available)
+        run: |
+          # clone the Brain so the adapter tests exercise REAL mode
+          git clone --depth 1 https://github.com/TEKAweb/TEKA-BRAIN.git brain-src
+          export TEKA_BRAIN_PATH="$PWD/brain-src"
+          python -m pytest backend/tests -q
+      - name: Backend tests (brain-absent path must also pass)
+        run: |
+          rm -rf brain-src
+          python -m pytest backend/tests -q
+
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - run: npm ci
+      - run: npm run build

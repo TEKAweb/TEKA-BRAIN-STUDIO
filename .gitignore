@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.pytest_cache/
+
+# Node / frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.tscache/
+
+# Studio local data (sessions, experiments) — never commit user runs
+backend/data/
+data/
+
+# OS / editor
+.DS_Store
+*.log
+
+# SECURITY: never commit credentials of any kind
+*.pem
+*.key
+.env

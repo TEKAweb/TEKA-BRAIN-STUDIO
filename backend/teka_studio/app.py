@@ -1,0 +1,280 @@
+"""TEKA-BRAIN Studio — FastAPI application.
+
+All routes are validated, bounded, and local-first. The only side effects are
+under the Studio data dir. The built frontend is served statically when present.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.staticfiles import StaticFiles
+
+from . import CONTRACT_VERSION, __version__
+from .brain_loader import load_brain, wall_layouts
+from .config import settings
+from .demo import load_demo_dataset
+from .events import EventRecorder, capture_main_loop
+from .experiments import (experiment_csv, list_experiments, load_experiment,
+                          run_experiment)
+from .memory_api import (associations, brain_events, consolidation_history,
+                         decisions, episodic, goals, metrics, partial_cue,
+                         routines, semantic, skills, working_memory)
+from .schemas import (ExperimentRequest, ResetRequest, SessionConfig,
+                      StepRequest, TrialsRequest)
+from .session import CognitiveSession, SessionManager
+
+
+class StudioState:
+    brain = None
+    sessions: Optional[SessionManager] = None
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    capture_main_loop(asyncio.get_running_loop())
+    settings.ensure_dirs()
+    StudioState.brain = load_brain(settings.brain_path)
+    StudioState.sessions = SessionManager(StudioState.brain, settings)
+    yield
+    for sid in list(StudioState.sessions.list_ids()):
+        StudioState.sessions.close(sid)
+
+
+def create_app() -> FastAPI:
+    app = FastAPI(
+        title="TEKA-BRAIN Studio API",
+        version=__version__,
+        description="Inspection API for the TEKA-BRAIN cognitive architecture "
+                    f"(event contract {CONTRACT_VERSION}, experimental).",
+        lifespan=lifespan,
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origins,
+        allow_methods=["GET", "POST"],
+        allow_headers=["*"],
+    )
+    _routes(app)
+    dist = settings.frontend_dist
+    if dist.exists() and (dist / "index.html").exists():
+        app.mount("/", StaticFiles(directory=str(dist), html=True), name="frontend")
+    return app
+
+
+def _get_session(session_id: str) -> CognitiveSession:
+    sess = StudioState.sessions.get(session_id)
+    if sess is None:
+        raise HTTPException(status_code=404, detail="session not found")
+    return sess
+
+
+def _routes(app: FastAPI) -> None:
+    # ---------- system ----------
+    @app.get("/api/v1/system/capabilities")
+    def capabilities() -> Dict[str, Any]:
+        brain = StudioState.brain
+        return {
+            "studio_version": __version__,
+            "contract_version": CONTRACT_VERSION,
+            "mode": "real" if brain and brain.available else "demo",
+            "brain_available": bool(brain and brain.available),
+            "brain_version": brain.version if brain else None,
+            "brain_release": brain.release if brain else None,
+            "brain_path": brain.source_path if brain else None,
+            "probes": brain.probes if brain else {},
+            "failures": brain.failures if brain else {},
+            "wall_layouts": wall_layouts(brain) if brain and brain.available else {},
+            "privacy": "no telemetry; no outbound network calls; local-first",
+        }
+
+    @app.get("/api/v1/system/health")
+    def health() -> Dict[str, str]:
+        return {"status": "ok", "mode": "real" if StudioState.brain and StudioState.brain.available else "demo"}
+
+    # ---------- sessions ----------
+    @app.post("/api/v1/sessions")
+    def create_session(cfg: SessionConfig) -> Dict[str, Any]:
+        sess = StudioState.sessions.create(cfg)
+        return sess.snapshot()
+
+    @app.get("/api/v1/sessions")
+    def list_sessions() -> Dict[str, Any]:
+        return {"sessions": StudioState.sessions.list_ids()}
+
+    @app.get("/api/v1/sessions/{session_id}")
+    def session_snapshot(session_id: str) -> Dict[str, Any]:
+        return _get_session(session_id).snapshot()
+
+    @app.post("/api/v1/sessions/{session_id}/step")
+    def session_step(session_id: str, req: StepRequest) -> Dict[str, Any]:
+        return _get_session(session_id).step(req.steps)
+
+    @app.post("/api/v1/sessions/{session_id}/episode")
+    def session_episode(session_id: str) -> Dict[str, Any]:
+        return _get_session(session_id).run_episode()
+
+    @app.post("/api/v1/sessions/{session_id}/trials")
+    def session_trials(session_id: str, req: TrialsRequest) -> Dict[str, Any]:
+        return _get_session(session_id).run_trials(req.count)
+
+    @app.post("/api/v1/sessions/{session_id}/reset")
+    def session_reset(session_id: str, req: ResetRequest) -> Dict[str, Any]:
+        return _get_session(session_id).reset(req.keep_memory)
+
+    @app.delete("/api/v1/sessions/{session_id}")
+    def session_delete(session_id: str) -> Dict[str, Any]:
+        StudioState.sessions.close(session_id)
+        return {"closed": session_id}
+
+    # ---------- events ----------
+    @app.get("/api/v1/sessions/{session_id}/events")
+    def session_events(session_id: str, since_seq: int = 0, limit: int = Query(200, ge=1, le=2000),
+                       kind: Optional[str] = None) -> Dict[str, Any]:
+        sess = _get_session(session_id)
+        evs = sess.recorder.since(since_seq, limit)
+        if kind:
+            evs = [e for e in evs if e["kind"] == kind]
+        return {"events": evs, "last_seq": sess.recorder.last_seq}
+
+    @app.websocket("/api/v1/sessions/{session_id}/events/stream")
+    async def session_events_stream(ws: WebSocket, session_id: str, since_seq: int = 0):
+        sess = StudioState.sessions.get(session_id)
+        if sess is None:
+            await ws.close(code=4404)
+            return
+        await ws.accept()
+        sid, q = await sess.recorder.subscribe()
+        try:
+            # replay from the ring buffer first
+            for ev in sess.recorder.since(since_seq, limit=5000):
+                await ws.send_json(ev)
+            await ws.send_json({"kind": "stream.synced", "last_seq": sess.recorder.last_seq,
+                                "session_id": session_id})
+            while True:
+                try:
+                    ev = await asyncio.wait_for(q.get(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    await ws.send_json({"kind": "stream.ping",
+                                        "last_seq": sess.recorder.last_seq})
+                    continue
+                await ws.send_json(ev)
+        except WebSocketDisconnect:
+            pass
+        finally:
+            await sess.recorder.unsubscribe(sid)
+
+    # ---------- memory ----------
+    @app.get("/api/v1/sessions/{session_id}/memory/episodic")
+    def mem_episodic(session_id: str, limit: int = Query(100, ge=1, le=300),
+                     kind: Optional[str] = None,
+                     validation_status: Optional[str] = None,
+                     state_key: Optional[str] = None,
+                     include_archived: bool = False):
+        return episodic(_get_session(session_id), limit=limit, kind=kind,
+                        validation_status=validation_status, state_key=state_key,
+                        include_archived=include_archived)
+
+    @app.get("/api/v1/sessions/{session_id}/memory/episodic/cue")
+    def mem_episodic_cue(session_id: str, state: Optional[int] = None,
+                         action: Optional[int] = None,
+                         reward_sign: Optional[int] = None,
+                         done: Optional[bool] = None,
+                         next_state: Optional[int] = None,
+                         context: str = "", limit: int = Query(10, ge=1, le=50)):
+        return partial_cue(_get_session(session_id), state=state, action=action,
+                           reward_sign=reward_sign, done=done, next_state=next_state,
+                           context=context, limit=limit)
+
+    @app.get("/api/v1/sessions/{session_id}/memory/semantic")
+    def mem_semantic(session_id: str, subject: Optional[str] = None,
+                     predicate: Optional[str] = None, object_: Optional[str] = None,
+                     include_superseded: bool = False,
+                     limit: int = Query(100, ge=1, le=300)):
+        return semantic(_get_session(session_id), subject=subject, predicate=predicate,
+                        object_=object_, include_superseded=include_superseded, limit=limit)
+
+    @app.get("/api/v1/sessions/{session_id}/memory/associations")
+    def mem_associations(session_id: str, limit: int = Query(200, ge=1, le=1000),
+                         node_id: Optional[str] = None):
+        return associations(_get_session(session_id), limit=limit, node_id=node_id)
+
+    @app.get("/api/v1/sessions/{session_id}/memory/working")
+    def mem_working(session_id: str):
+        return working_memory(_get_session(session_id))
+
+    @app.get("/api/v1/sessions/{session_id}/memory/routines")
+    def mem_routines(session_id: str, status: Optional[str] = None):
+        return routines(_get_session(session_id), status=status)
+
+    @app.get("/api/v1/sessions/{session_id}/memory/skills")
+    def mem_skills(session_id: str):
+        return skills(_get_session(session_id))
+
+    @app.get("/api/v1/sessions/{session_id}/memory/goals")
+    def mem_goals(session_id: str, status: Optional[str] = None):
+        return goals(_get_session(session_id), status=status)
+
+    @app.get("/api/v1/sessions/{session_id}/memory/consolidation")
+    def mem_consolidation(session_id: str, limit: int = Query(50, ge=1, le=300)):
+        return consolidation_history(_get_session(session_id), limit=limit)
+
+    # ---------- decisions / metrics ----------
+    @app.get("/api/v1/sessions/{session_id}/decisions")
+    def session_decisions(session_id: str, limit: int = Query(200, ge=1, le=1000),
+                          episode: Optional[int] = None):
+        return decisions(_get_session(session_id), limit=limit, episode=episode)
+
+    @app.get("/api/v1/sessions/{session_id}/metrics")
+    def session_metrics(session_id: str):
+        return metrics(_get_session(session_id))
+
+    @app.get("/api/v1/sessions/{session_id}/brain-events")
+    def session_brain_events(session_id: str, limit: int = Query(100, ge=1, le=1000),
+                             channel: Optional[str] = None,
+                             level: Optional[str] = None):
+        return brain_events(_get_session(session_id), limit=limit, channel=channel, level=level)
+
+    # ---------- experiments ----------
+    @app.post("/api/v1/experiments")
+    def experiments_run(req: ExperimentRequest):
+        try:
+            return run_experiment(StudioState.brain, settings, req)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.get("/api/v1/experiments")
+    def experiments_list():
+        return {"experiments": list_experiments(settings)}
+
+    @app.get("/api/v1/experiments/{exp_id}")
+    def experiment_get(exp_id: str, format: Optional[str] = None):
+        result = load_experiment(settings, exp_id)
+        if result is None:
+            raise HTTPException(status_code=404, detail="experiment not found")
+        if format == "csv":
+            return PlainTextResponse(experiment_csv(result), media_type="text/csv")
+        return result
+
+    # ---------- demo ----------
+    @app.get("/api/v1/demo/dataset")
+    def demo_dataset():
+        data = load_demo_dataset()
+        if not data.get("available"):
+            return JSONResponse(data, status_code=200)
+        return data
+
+    @app.get("/api/v1/demo/meta")
+    def demo_meta():
+        data = load_demo_dataset()
+        return {k: v for k, v in data.items() if k != "events"} | {
+            "event_count": len(data.get("events", []))}
+
+
+app = create_app()
