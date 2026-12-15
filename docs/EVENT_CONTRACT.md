@@ -22,8 +22,9 @@
    file per session is the durable record. No unbounded growth.
 4. **No wall-clock-only causality.** Cognitive ordering uses `(episode, step, stage_index)`;
    wall-clock `ts` is presentational metadata only.
-5. **Nothing is rendered that was not observed.** Missing information is exposed as `null`
-   with an explicit `unavailable_reason` — the UI renders "unavailable", never a placeholder.
+5. **Nothing is rendered that was not observed.** Missing information is exposed as `null` / a
+   missing field, and the UI renders it as "unavailable" — never a placeholder value. (A typed
+   `unavailable_reason` field is planned but NOT implemented in v0.1; see §8.)
 
 ## 2. Envelope
 
@@ -53,7 +54,7 @@
 | `brain.event` | brain | whenever a new `event_log` row appears while polling | verbatim row: `channel`, `event_type`, `level`, `data` |
 | `episode.finished` | adapter | `done` or `max_steps` | `return`, `steps`, `success`, stage timing totals, decision record from `policy.after_episode()` |
 | `session.reset` | adapter | explicit reset | reason |
-| `trial.summary` | adapter | end of each trial (multi-trial runs) | per-trial metrics |
+| ~~`trial.summary`~~ | — | **not implemented in v0.1** — multi-trial results are returned in the REST body of `POST .../trials`, not as events | — |
 
 ## 4. `cognitive.step` payload (the heart)
 
@@ -71,12 +72,14 @@
   "knowledge": [ /* semantic fact dicts, ≤5, with confidence + validation_status */ ],
   "plan": { /* Plan.to_dict(): chosen{strategy,steps,expected_success,evidence}, alternatives, n_subgoals */ },
   "decision": {
-    "source": "plan_explore | policy_weighted | assoc_prior | fact_reward | fact_avoid | arbitration | wm_replan_explore | policy_fallback | wm_guard_replaced | routine_precondition_break",
-    "action": 2, "action_name": "left",
+    // actual source values emitted in v0.1 (all real Brain trace sources plus
+    // two adapter-derived labels; enum matches the demo dataset counts):
+    "source": "plan_explore | policy_weighted | policy_fallback | assoc_prior | fact_reward | fact_avoid | arbitration | wm_replan_explore | wm_guard_replaced | wm_guard_active | routine_precondition_break | plan_routine* | plan_policy_step* | legacy_agent_act*",
+    "action": 2, "action_name": "left",   // action_name may be absent on derived decisions
     "excluded": [ ],
-    "details": { /* verbatim DecisionTrace.details */ },
-    "origin_note": null            // "derived-routine-step" when ActStage took the routine path (no decide() trace exists)
+    "details": { /* verbatim DecisionTrace.details */ }
   },
+  "decision_origin_note": null   // SIBLING of decision (not inside it): "derived-routine-step" (routine path — no decide() trace exists) or "derived-no-decision-policy" (random agent)
   "arbitration": { /* full ArbitrationResult.to_dict(): trace{candidates_received, trust_evaluations,
                      legality_filtered, scores, conflicts, abstention, selected_id, selected_action} or null */ },
   "stage_timings": { "perceive": 0.01, "…": 0.0 },
@@ -90,8 +93,10 @@
 ```
 
 Notes:
-- `decision.origin_note = "derived-routine-step"` marks the only adapter-*derived* source label
-  (the Brain executes routine steps inside `ActStage` before `decide()` and records no trace row).
+- `decision_origin_note = "derived-routine-step"` marks the only adapter-*derived* routine attribution
+  (the Brain executes routine steps inside `ActStage` before `decide()` and records no trace row);
+  `"derived-no-decision-policy"` marks steps where no decision policy is installed (random agent).
+  Steps carrying a note are also flagged `derived: true` on the envelope.
 - `arbitration` is `null` unless the arbitration path actually ran this step
   (the Brain runs it only in the safe-fallback path, `decision.py:602-738`).
 - `associated` energies are real spreading-activation outputs; the UI labels them
@@ -118,9 +123,22 @@ Notes:
 
 ## 6. Backpressure & safety
 
-- WebSocket clients that fall behind receive a `stream.truncated` notice with the lost range;
-  they re-sync via `?since_seq=`. The recorder never blocks the cognitive loop.
+- WebSocket slow-client behavior in v0.1: the per-client queue is bounded; when full, frames for
+  that client are **silently dropped** (counted in `dropped_for_clients`) and the loop never
+  blocks. There is **no** `stream.truncated` frame yet — a client that falls behind must re-sync
+  via `?since_seq=` on the REST endpoint. (A `stream.truncated` notice is planned; see §8.)
+- WS control frames currently emitted: `stream.synced` (after buffer replay) and `stream.ping`
+  (every 15 s of quiet).
 - All query parameters are validated (bounds-capped `limit`s); session ids are server-generated
   UUIDs; the API never accepts filesystem paths from clients.
 - The Studio performs **no network I/O** except listening on its configured host/port; no
   telemetry, no external calls, no embedded third-party scripts.
+
+## 8. Documented-but-not-implemented (honesty ledger, v0.1)
+
+| Item | Status |
+| --- | --- |
+| `unavailable_reason` typed field | planned — missing values are `null`/absent today |
+| `trial.summary` event kind | planned — trial results travel in the REST body today |
+| `stream.truncated` WS frame | planned — slow clients get silent drops + REST re-sync today |
+| Session replay (JSONL re-simulation UI) | proposed (GRIDWORLD_FEASIBILITY §3) — not implemented |

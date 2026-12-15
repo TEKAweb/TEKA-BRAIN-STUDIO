@@ -11,7 +11,7 @@ const FEATURES = [
   },
   {
     ico: "▦", title: "GridWorld Lab",
-    body: "Run a real TEKA-BRAIN agent in the real environment. Step, play, run trials, replay. Environment state, agent observation, working memory and decisions shown side by side.",
+    body: "Run a real TEKA-BRAIN agent in the real environment. Step, play, run trials, finish episodes. Environment state, agent observation, working memory and decisions shown side by side.",
     to: "/gridworld",
   },
   {
@@ -26,7 +26,7 @@ const FEATURES = [
   },
   {
     ico: "⏱", title: "Event Timeline",
-    body: "Every observable behavior is a typed event (contract v0.1). Filter, search, export JSON/CSV, and compare sessions — driven by actual events, never by a script.",
+    body: "Every observable behavior is a typed event (contract v0.1). Filter, search, export JSON/CSV, and compare the current buffer against the demo session — driven by actual events, never by a script.",
     to: "/timeline",
   },
   {

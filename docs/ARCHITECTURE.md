@@ -38,7 +38,7 @@ directly — only event envelopes and API responses.
 | `teka_studio/config.py` | `StudioSettings` (env-overridable): `TEKA_BRAIN_PATH`, data dir, buffer caps, host/port, CORS for dev |
 | `teka_studio/brain_loader.py` | locates & imports `teka_brain` safely (env path → installed package → vendored location), probes every capability the Studio uses, reports failures per-component |
 | `teka_studio/schemas.py` | Pydantic models: `SessionConfig`, `StepRequest`, snapshots, event envelope — single source of truth for the API |
-| `teka_studio/events.py` | `EventRecorder`: monotonic `seq`, bounded ring buffer, per-session JSONL, async broadcast hub with slow-client truncation notices |
+| `teka_studio/events.py` | `EventRecorder`: monotonic `seq`, bounded ring buffer, per-session JSONL, async broadcast hub with bounded per-client queues (slow clients are dropped, counted, and re-sync via REST `since_seq`) |
 | `teka_studio/session.py` | `CognitiveSession`: builds the full cognitive stack from public constructors, drives `run_step_cycle` step-by-step (mirroring the Brain's own `run_episode` sequence exactly), serializes `CycleContext` → `cognitive.step` envelopes, polls native `event_log` |
 | `teka_studio/memory_api.py` | read-only serializers over `MemoryStore` getters (params validated, limits capped) |
 | `teka_studio/experiments.py` | `ExperimentRunner`: arms × seeds × episodes with per-mechanism/memory toggles, real statistics via `teka_brain.learning.rl.metrics`, JSON/CSV export |
@@ -50,16 +50,16 @@ directly — only event envelopes and API responses.
 ```
 src/
   api/        typed client (fetch + WS), types mirrored from the backend schemas
-  state/      AppContext: mode (real|demo), connection status, settings (theme, backend url)
-  components/ design-system primitives (Panel, Badge, Stat, Toggle, Tabs, Drawer, DataSourceBadge…)
+  state/      AppContext: mode (real|demo), connection status, settings (theme, prefer-demo)
+  components/ design-system primitives (Panel, Badge, Stat, Bar, Sparkline, Toggle, Tabs, Drawer, ModeBadge, JsonView)
   modules/    one folder per product area:
     overview/      project explanation + capability status
     live/          Cognitive Activity Map (14 real stage nodes + step stream)
-    memory/        Memory Explorer (6 tabs, search/filter/detail, before-after)
+    memory/        Memory Explorer (7 tabs, search/filter/detail drawer, counts + uncertainty panel)
     decisions/     Decision Inspector (timeline + full anatomy + arbitration view)
-    gridworld/     GridWorld Lab (canvas editor, controls, side panels, replay)
+    gridworld/     GridWorld Lab (SVG grid render, controls, observation/decision/memory/episode panels)
     experiments/   Experiment Lab (arms, seeds, results, export)
-    timeline/      Event Timeline (filters, scrubber, detail, export, compare)
+    timeline/      Event Timeline (kind/origin filters, JSON search, detail, JSON/CSV export, demo-referenced compare)
     docs/          Developer documentation (in-app, rendered from typed data)
     settings/      theme, mode, endpoint, buffer info, privacy statement
   styles/     tokens.css (design tokens) + global.css
@@ -81,9 +81,10 @@ structured; a graph/chart library would add weight without honesty value.
 
 ## 5. Storage & safety
 
-- Session data: `data/sessions/<id>/events.jsonl` + `summary.json` (bounded by session; user
-  can delete from Settings). Experiments: `data/experiments/<id>.json`.
-- SQLite stores are session-scoped (`:memory:` by default, file-backed for replayable sessions).
+- Session data: `data/sessions/<id>/events.jsonl` (bounded per session; delete the folder to
+  remove a recording — no in-app deletion UI in v0.1). Experiments: `data/experiments/<id>.json`.
+- SQLite stores are session-scoped and in-memory (`:memory:`); the durable record is the
+  per-session JSONL event file.
 - Input validation on every route (Pydantic + explicit bounds). No path parameters reach the
   filesystem. No secrets, no network calls, no telemetry — the backend binds localhost by
   default and performs zero outbound connections.

@@ -23,7 +23,8 @@ cd frontend && npm install && npm run dev
 ```
 
 Environment variables: `TEKA_BRAIN_PATH`, `TEKA_STUDIO_DATA` (default `data/`),
-`TEKA_STUDIO_HOST/PORT`, `TEKA_STUDIO_EVENT_BUFFER` (default 20000),
+`TEKA_STUDIO_DIST` (built frontend dir served by the backend), `TEKA_STUDIO_HOST/PORT`,
+`TEKA_STUDIO_EVENT_BUFFER` (default 20000), `TEKA_STUDIO_WS_QUEUE` (default 2000),
 `TEKA_STUDIO_CORS` (dev origins).
 
 ## 3. Library integration (Python)

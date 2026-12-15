@@ -54,7 +54,7 @@ print("memory:", snap["memory"])
 print("decision sources:", snap["decision_counts"])
 
 # every event is also persisted to data/sessions/<id>/events.jsonl
-# (the Studio Event Timeline can replay it)`;
+# (inspectable in the Studio Event Timeline — replay UI is proposed, not in v0.1)`;
 
 const HTTP_EXAMPLE = `# create a session with real Brain knobs
 curl -s localhost:8741/api/v1/sessions -X POST \\

@@ -207,7 +207,7 @@ export default function ExperimentLabPage(): JSX.Element {
                     <div className="tbl-wrap">
                       <table className="tbl">
                         <thead><tr>
-                          <th>arm</th><th>train success</th><th>eval success</th><th>eps→90%</th><th>seeds ≥90%</th><th>Wilson 95%</th>
+                          <th>arm</th><th>train success</th><th>eval success</th><th>eps→90%</th><th>seeds ≥90%</th><th>Wilson 95% (seed-level)</th>
                         </tr></thead>
                         <tbody>
                           {result.arms.map((a) => (
@@ -215,8 +215,8 @@ export default function ExperimentLabPage(): JSX.Element {
                               <td><Badge tone="blue">{a.label}</Badge></td>
                               <td className="mono">{fmt(a.summary.train_success_rate_mean * 100, 1)}%</td>
                               <td className="mono">{fmt(a.summary.eval_success_rate_mean * 100, 1)}%</td>
-                              <td className="mono">{a.summary.episodes_to_0_9_mean ?? "—"}</td>
-                              <td className="mono">{a.summary.seeds_reached_0_9}/{a.seeds.length}</td>
+                              <td className="mono">{a.summary["episodes_to_0.9_mean"] ?? "—"}</td>
+                              <td className="mono">{a.summary["seeds_reached_0.9"]}/{a.seeds.length}</td>
                               <td className="mono faint">
                                 {a.summary.wilson_ci_train_success
                                   ? `[${fmt(a.summary.wilson_ci_train_success[0], 2)}, ${fmt(a.summary.wilson_ci_train_success[1], 2)}]`

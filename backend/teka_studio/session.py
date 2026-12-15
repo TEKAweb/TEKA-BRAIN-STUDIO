@@ -11,11 +11,13 @@ events. No core code is modified; nothing shown to the user is synthesized.
 from __future__ import annotations
 
 import json
+import threading
 import time
 import uuid
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .brain_loader import BrainHandle
 from .config import StudioSettings
@@ -35,8 +37,11 @@ def _jsonable(x: Any) -> Any:
         return [_jsonable(v) for v in x]
     if hasattr(x, "to_dict") and callable(x.to_dict):
         return _jsonable(x.to_dict())
-    if isinstance(x, (int,)).__class__ and hasattr(x, "item"):
-        return x.item()  # numpy scalars
+    if hasattr(x, "item"):
+        try:
+            return x.item()  # numpy scalars / 0-d arrays
+        except (ValueError, TypeError, AttributeError):
+            pass  # multi-element ndarray has no single item — stringify below
     return str(x)
 
 
@@ -56,6 +61,14 @@ class CognitiveSession:
         self.brain = brain
         self.settings = settings
         self.created_at = time.time()
+        # --- thread confinement (audit fix, 2026-12-16) -----------------
+        # The Brain's MemoryStore binds its SQLite connection to the thread
+        # that created it (sqlite3 check_same_thread default). FastAPI runs
+        # sync routes on any threadpool worker, so ALL Brain access for one
+        # session is confined to this session's single dedicated worker
+        # thread. Public methods submit work here; never call Brain objects
+        # directly from a request thread.
+        self._lock = threading.RLock()
 
         jsonl = settings.data_dir / "sessions" / self.id / "events.jsonl" if persist else None
         self.recorder = EventRecorder(
@@ -64,8 +77,10 @@ class CognitiveSession:
             jsonl_path=jsonl,
             ws_queue_size=settings.ws_queue_size,
         )
-        self._build_stack()
-        self._emit_created()
+        self._exec = ThreadPoolExecutor(max_workers=1,
+                                        thread_name_prefix=f"cog-{self.id[2:]}")
+        # build the cognitive stack ON the session thread (SQLite affinity)
+        self._exec.submit(self._init_stack).result()
 
     # ------------------------------------------------------------------
     # stack construction (public constructors only)
@@ -183,6 +198,26 @@ class CognitiveSession:
             return 0 <= nr < env.rows and 0 <= nc < env.cols and (nr, nc) not in env.walls
 
         return legal
+
+    # ------------------------------------------------------------------
+    # thread confinement
+    # ------------------------------------------------------------------
+    def _init_stack(self) -> None:
+        """Runs on the session thread: build the stack, emit session.created."""
+        self._build_stack()
+        self._emit_created()
+
+    def submit(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Future:
+        """Schedule ``fn(*args, **kwargs)`` on this session's Brain thread."""
+        return self._exec.submit(self._guarded, fn, args, kwargs)
+
+    def call(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """Run ``fn(*args, **kwargs)`` on the Brain thread and wait for it."""
+        return self.submit(fn, *args, **kwargs).result()
+
+    def _guarded(self, fn: Callable[..., Any], args: tuple, kwargs: dict) -> Any:
+        with self._lock:
+            return fn(*args, **kwargs)
 
     # ------------------------------------------------------------------
     # event helpers
@@ -420,6 +455,9 @@ class CognitiveSession:
     # public control API
     # ------------------------------------------------------------------
     def step(self, n: int = 1) -> Dict[str, Any]:
+        return self.call(self._step_impl, n)
+
+    def _step_impl(self, n: int) -> Dict[str, Any]:
         seq0 = self.recorder.last_seq
         summaries: List[Dict[str, Any]] = []
         for _ in range(max(1, n)):
@@ -428,9 +466,12 @@ class CognitiveSession:
                 summaries.append(summary)
         events = self.recorder.since(seq0, limit=5000)
         return {"events": events, "episode_summaries": summaries,
-                "snapshot": self.snapshot()}
+                "snapshot": self._snapshot_locked()}
 
     def run_episode(self) -> Dict[str, Any]:
+        return self.call(self._run_episode_impl)
+
+    def _run_episode_impl(self) -> Dict[str, Any]:
         seq0 = self.recorder.last_seq
         if not self._in_episode:
             self._start_episode()
@@ -439,10 +480,14 @@ class CognitiveSession:
         while self._in_episode and guard < self.env.cfg.max_steps + 5:
             _, summary = self._run_one_step()
             guard += 1
-        return {"episode_summary": summary, "events": self.recorder.since(seq0, limit=20000),
-                "snapshot": self.snapshot()}
+        return {"episode_summary": summary,
+                "events": self.recorder.since(seq0, limit=20000),
+                "snapshot": self._snapshot_locked()}
 
     def run_trials(self, count: int) -> Dict[str, Any]:
+        return self.call(self._run_trials_impl, count)
+
+    def _run_trials_impl(self, count: int) -> Dict[str, Any]:
         seq0 = self.recorder.last_seq
         summaries = []
         for _ in range(max(1, count)):
@@ -455,21 +500,28 @@ class CognitiveSession:
             if self._episode_summaries:
                 summaries.append(self._episode_summaries[-1])
         return {"trials": summaries, "events": self.recorder.since(seq0, limit=20000),
-                "snapshot": self.snapshot()}
+                "snapshot": self._snapshot_locked()}
 
     def reset(self, keep_memory: bool = True) -> Dict[str, Any]:
+        return self.call(self._reset_impl, keep_memory)
+
+    def _reset_impl(self, keep_memory: bool) -> Dict[str, Any]:
         if keep_memory:
             self._in_episode = False
             self.recorder.emit("session.reset", {"keep_memory": True})
-            return {"snapshot": self.snapshot()}
+            return {"snapshot": self._snapshot_locked()}
         self._build_stack()
         self.recorder.emit("session.reset", {"keep_memory": False})
-        return {"snapshot": self.snapshot()}
+        return {"snapshot": self._snapshot_locked()}
 
     # ------------------------------------------------------------------
     # snapshot
     # ------------------------------------------------------------------
     def snapshot(self) -> Dict[str, Any]:
+        """Session snapshot — safe from any thread (confined to Brain thread)."""
+        return self.call(self._snapshot_locked)
+
+    def _snapshot_locked(self) -> Dict[str, Any]:
         return {
             "session_id": self.id,
             "mode": "real",
@@ -496,7 +548,15 @@ class CognitiveSession:
         }
 
     def close(self) -> None:
+        # Close the store on the Brain thread (SQLite affinity), then stop.
+        try:
+            self._exec.submit(self._close_store).result(timeout=10)
+        except Exception:  # noqa: BLE001
+            pass
+        self._exec.shutdown(wait=False)
         self.recorder.close()
+
+    def _close_store(self) -> None:
         try:
             self.store.close()
         except Exception:  # noqa: BLE001

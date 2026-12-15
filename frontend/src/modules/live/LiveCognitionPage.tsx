@@ -107,7 +107,7 @@ function ActivityMap({ activeStages, onSelect, selected, nullStages }: {
             </text>
             <text x={n.x + NODE_W / 2} y={n.y + 33} textAnchor="middle" fontSize={9}
               fill={isNull ? "var(--tx-3)" : "var(--tx-2)"} fontFamily="var(--font-mono)">
-              {isNull ? "not installed" : isActive ? `${fmt(act?.ms)} ms` : "idle"}
+              {isNull ? "no runs yet" : isActive ? `${fmt(act?.ms)} ms` : "idle"}
             </text>
             {endGroup && (
               <text x={n.x + NODE_W / 2} y={n.y - 6} textAnchor="middle" fontSize={8.5} fill="var(--tx-3)">
@@ -188,7 +188,7 @@ export default function LiveCognitionPage(): JSX.Element {
               <div className="row wrap" style={{ gap: 16, marginTop: 8, fontSize: 11 }}>
                 <span><span className="legend-dot" style={{ background: "var(--blue)" }} /> active this step</span>
                 <span><span className="legend-dot" style={{ background: "var(--amber)" }} /> runs at episode end</span>
-                <span><span className="legend-dot" style={{ background: "var(--bg-3)" }} /> not installed (null stage)</span>
+                <span><span className="legend-dot" style={{ background: "var(--bg-3)" }} /> no runs yet (or stage disabled for this session)</span>
               </div>
             </div>
             <div style={{ flex: "0 1 360px", minWidth: 280 }} className="col">

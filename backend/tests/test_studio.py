@@ -7,6 +7,7 @@ Studio's own code is still exercised in demo/absence paths.
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -18,7 +19,7 @@ sys.path.insert(0, str(REPO / "backend"))
 from teka_studio.brain_loader import load_brain  # noqa: E402
 from teka_studio.config import StudioSettings  # noqa: E402
 
-BRAIN = load_brain("")
+BRAIN = load_brain(os.environ.get("TEKA_BRAIN_PATH", ""))
 SETTINGS = StudioSettings(data_dir=Path("/tmp/teka-studio-tests"))
 
 requires_brain = pytest.mark.skipif(
@@ -186,17 +187,17 @@ class TestCognitiveSession:
         from teka_studio import memory_api
         sess = self._session()
         sess.run_trials(2)
-        epi = memory_api.episodic(sess, limit=20)
+        epi = sess.call(memory_api.episodic, sess, limit=20)
         assert epi["count"] > 0 and "origin" in epi["records"][0]
-        sem = memory_api.semantic(sess)
+        sem = sess.call(memory_api.semantic, sess)
         assert "facts" in sem and "contradictions" in sem
-        assoc = memory_api.associations(sess)
+        assoc = sess.call(memory_api.associations, sess)
         assert "edges" in assoc
-        wm = memory_api.working_memory(sess)
+        wm = sess.call(memory_api.working_memory, sess)
         assert wm["capacity"] == 12
-        dec = memory_api.decisions(sess)
+        dec = sess.call(memory_api.decisions, sess)
         assert "traces" in dec
-        met = memory_api.metrics(sess)
+        met = sess.call(memory_api.metrics, sess)
         assert met["episodes"] == 2
         sess.close()
 
@@ -208,7 +209,7 @@ class TestCognitiveSession:
         step_ev = [e for e in out["events"] if e["kind"] == "cognitive.step"][-1]
         d = step_ev["data"]
         assert d["associated"] == [] and d["knowledge"] == []
-        sem = memory_api.semantic(sess)
+        sem = sess.call(memory_api.semantic, sess)
         assert sem["stats"] is None
         sess.close()
 
@@ -216,7 +217,7 @@ class TestCognitiveSession:
         from teka_studio import memory_api
         sess = self._session(agent_type="random")
         sess.step(2)
-        dec = memory_api.decisions(sess)
+        dec = sess.call(memory_api.decisions, sess)
         assert dec["traces"] == []
         assert "not installed" in dec.get("note", "")
         sess.close()
@@ -370,3 +371,75 @@ class TestDemoDataset:
             assert s["origin"] == "adapter"
             assert "decision" in s["data"] and "memory_after" in s["data"]
         assert data["episode_summaries"], "must contain real episode summaries"
+
+
+# ---------------------------------------------------------------------------
+# audit regression tests (2026-12-16 independent audit)
+# ---------------------------------------------------------------------------
+class TestAuditRegressions:
+    @requires_brain
+    def test_load_brain_honors_env_var(self, monkeypatch):
+        """TEKA_BRAIN_PATH must be honored wherever load_brain is called —
+        not only by the app lifespan (audit finding: tests silently skipped)."""
+        monkeypatch.setenv("TEKA_BRAIN_PATH", BRAIN.source_path or "")
+        handle = load_brain(os.environ["TEKA_BRAIN_PATH"])
+        assert handle.available, f"explicit path failed: {handle.failures}"
+        assert handle.source_path == BRAIN.source_path
+
+    def test_jsonable_numpy_values(self):
+        """_jsonable must survive numpy scalars AND multi-element arrays."""
+        np = pytest.importorskip("numpy")
+        from teka_studio.session import _jsonable
+        assert _jsonable(np.float64(0.25)) == 0.25
+        assert _jsonable(np.int64(7)) == 7
+        arr = _jsonable(np.array([1.0, 2.0]))
+        assert isinstance(arr, (list, str)), f"multi-element array must not raise: got {arr!r}"
+
+    @requires_brain
+    def test_concurrent_steps_are_serialized(self):
+        """Concurrent POST /step-equivalent calls must never interleave the
+        episode driver (audit finding: sync routes run in a threadpool)."""
+        from concurrent.futures import ThreadPoolExecutor
+        from teka_studio.schemas import SessionConfig
+        from teka_studio.session import CognitiveSession
+        sess = CognitiveSession(SessionConfig(max_steps=40), BRAIN, SETTINGS, persist=False)
+        try:
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                outs = list(pool.map(lambda _: sess.step(1), range(8)))
+        finally:
+            n = sess.snapshot()["counters"]["steps_total"]
+            sess.close()
+        seqs = [ev["seq"] for out in outs for ev in out["events"]]
+        assert len(seqs) == len(set(seqs)), "duplicate event seqs under concurrency"
+        assert seqs == sorted(seqs), "event seqs must be monotonic"
+        assert n >= 8, f"all concurrent steps must land: got {n}/8"
+
+    @requires_brain
+    def test_experiment_summary_keys_are_contract_stable(self):
+        """Frontend reads summary keys verbatim — this pins them (audit finding:
+        episodes_to_0.9_mean vs episodes_to_0_9_mean mismatch)."""
+        from teka_studio.experiments import run_experiment
+        from teka_studio.schemas import ArmConfig, ExperimentRequest, SessionConfig
+        req = ExperimentRequest(
+            name="key-contract", base=SessionConfig(max_steps=30),
+            arms=[ArmConfig(label="a")], seeds=[11], episodes=5, eval_episodes=5)
+        result = run_experiment(BRAIN, SETTINGS, req)
+        summary = result["arms"][0]["summary"]
+        for key in ("train_success_rate_mean", "eval_success_rate_mean",
+                    "episodes_to_0.9_mean", "seeds_reached_0.9",
+                    "wilson_ci_train_success"):
+            assert key in summary, f"contract key missing: {key}"
+
+    @requires_brain
+    def test_broken_brain_build_returns_503(self, monkeypatch):
+        """An incompatible Brain must degrade to an honest 503, not a raw 500."""
+        from fastapi.testclient import TestClient
+        import teka_studio.app as appmod
+        app = appmod.create_app()
+        with TestClient(app) as client:
+            def boom(cfg):
+                raise RuntimeError("simulated incompatible teka_brain: missing kwarg")
+            monkeypatch.setattr(appmod.StudioState.sessions, "create", boom)
+            r = client.post("/api/v1/sessions", json={"max_steps": 30})
+            assert r.status_code == 503
+            assert "incompatible" in r.json()["detail"].lower()

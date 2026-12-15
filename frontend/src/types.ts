@@ -201,8 +201,9 @@ export interface ExperimentResult {
     summary: {
       train_success_rate_mean: number;
       eval_success_rate_mean: number;
-      episodes_to_0_9_mean: number | null;
-      seeds_reached_0_9: number;
+      // keys mirror backend experiments.py verbatim (pinned by a regression test)
+      "episodes_to_0.9_mean": number | null;
+      "seeds_reached_0.9": number;
       wilson_ci_train_success: [number, number] | null;
     };
     seeds: Array<{

@@ -16,7 +16,7 @@ an actual 14-stage `IntegratedCognitiveLoop`.
 | Step-by-step execution | adapter drives `run_step_cycle(ctx)` per step | mirrors `run_episode` internals exactly (incl. TD-01 end-of-episode contract) |
 | Pause / resume / single-step / reset | adapter-level control of the step loop | trivially supported by the driver design |
 | Multiple trials | repeated episodes in one session; `runner.evaluate` for greedy eval | Wilson CI on success rates |
-| Session replay | Studio-recorded JSONL event log + `derive_seed` re-simulation | same-seed re-simulation is bit-identical on the same runtime (Brain-pinned tests) |
+| Session replay (proposed, NOT implemented in v0.1) | design: Studio-recorded JSONL event log + `derive_seed` re-simulation | same-seed re-simulation is bit-identical on the same runtime (Brain-pinned tests); the replay UI does not exist yet — recorded JSONL is inspectable in the Event Timeline |
 | Observations vs environment state | `CycleContext.perception` vs `env.pos/.steps` | the UI renders both separately |
 | Working memory / decision / memory panels | `ctx.wm_items`, `policy.traces`, store tables | live-updating |
 
@@ -40,7 +40,7 @@ an actual 14-stage `IntegratedCognitiveLoop`.
   `policy.last_arbitration_trace` — all values observed on public APIs in-process.
 - Routine-step decision attribution (`derived-routine-step`) because `ActStage` executes routine
   steps before `decide()` and records no trace row.
-- The replay index (step→`seq` map) over the recorded event stream.
+- Proposed (not implemented): a replay index (step→`seq` map) over the recorded event stream.
 
 ## 4. Honest experiment guidance (shown in the UI)
 

@@ -101,7 +101,16 @@ def _routes(app: FastAPI) -> None:
     # ---------- sessions ----------
     @app.post("/api/v1/sessions")
     def create_session(cfg: SessionConfig) -> Dict[str, Any]:
-        sess = StudioState.sessions.create(cfg)
+        try:
+            sess = StudioState.sessions.create(cfg)
+        except Exception as exc:  # noqa: BLE001 — an incompatible Brain must
+            # degrade to an honest 503, never a raw 500 (audit fix 2026-12-16).
+            raise HTTPException(
+                status_code=503,
+                detail=(f"session build failed — this teka_brain build is "
+                        f"incompatible or broken: {type(exc).__name__}: {exc}. "
+                        f"The Studio will not fake REAL mode; check "
+                        f"/api/v1/system/capabilities for probe details."))
         return sess.snapshot()
 
     @app.get("/api/v1/sessions")
@@ -171,15 +180,18 @@ def _routes(app: FastAPI) -> None:
             await sess.recorder.unsubscribe(sid)
 
     # ---------- memory ----------
+    # All memory/decision reads touch the Brain's SQLite store, which is
+    # thread-affine — they execute on the session's dedicated Brain thread.
     @app.get("/api/v1/sessions/{session_id}/memory/episodic")
     def mem_episodic(session_id: str, limit: int = Query(100, ge=1, le=300),
                      kind: Optional[str] = None,
                      validation_status: Optional[str] = None,
                      state_key: Optional[str] = None,
                      include_archived: bool = False):
-        return episodic(_get_session(session_id), limit=limit, kind=kind,
-                        validation_status=validation_status, state_key=state_key,
-                        include_archived=include_archived)
+        return _get_session(session_id).call(
+            episodic, _get_session(session_id), limit=limit, kind=kind,
+            validation_status=validation_status, state_key=state_key,
+            include_archived=include_archived)
 
     @app.get("/api/v1/sessions/{session_id}/memory/episodic/cue")
     def mem_episodic_cue(session_id: str, state: Optional[int] = None,
@@ -188,58 +200,70 @@ def _routes(app: FastAPI) -> None:
                          done: Optional[bool] = None,
                          next_state: Optional[int] = None,
                          context: str = "", limit: int = Query(10, ge=1, le=50)):
-        return partial_cue(_get_session(session_id), state=state, action=action,
-                           reward_sign=reward_sign, done=done, next_state=next_state,
-                           context=context, limit=limit)
+        sess = _get_session(session_id)
+        return sess.call(partial_cue, sess, state=state, action=action,
+                         reward_sign=reward_sign, done=done, next_state=next_state,
+                         context=context, limit=limit)
 
     @app.get("/api/v1/sessions/{session_id}/memory/semantic")
     def mem_semantic(session_id: str, subject: Optional[str] = None,
                      predicate: Optional[str] = None, object_: Optional[str] = None,
                      include_superseded: bool = False,
                      limit: int = Query(100, ge=1, le=300)):
-        return semantic(_get_session(session_id), subject=subject, predicate=predicate,
-                        object_=object_, include_superseded=include_superseded, limit=limit)
+        sess = _get_session(session_id)
+        return sess.call(semantic, sess, subject=subject, predicate=predicate,
+                         object_=object_, include_superseded=include_superseded,
+                         limit=limit)
 
     @app.get("/api/v1/sessions/{session_id}/memory/associations")
     def mem_associations(session_id: str, limit: int = Query(200, ge=1, le=1000),
                          node_id: Optional[str] = None):
-        return associations(_get_session(session_id), limit=limit, node_id=node_id)
+        sess = _get_session(session_id)
+        return sess.call(associations, sess, limit=limit, node_id=node_id)
 
     @app.get("/api/v1/sessions/{session_id}/memory/working")
     def mem_working(session_id: str):
-        return working_memory(_get_session(session_id))
+        sess = _get_session(session_id)
+        return sess.call(working_memory, sess)
 
     @app.get("/api/v1/sessions/{session_id}/memory/routines")
     def mem_routines(session_id: str, status: Optional[str] = None):
-        return routines(_get_session(session_id), status=status)
+        sess = _get_session(session_id)
+        return sess.call(routines, sess, status=status)
 
     @app.get("/api/v1/sessions/{session_id}/memory/skills")
     def mem_skills(session_id: str):
-        return skills(_get_session(session_id))
+        sess = _get_session(session_id)
+        return sess.call(skills, sess)
 
     @app.get("/api/v1/sessions/{session_id}/memory/goals")
     def mem_goals(session_id: str, status: Optional[str] = None):
-        return goals(_get_session(session_id), status=status)
+        sess = _get_session(session_id)
+        return sess.call(goals, sess, status=status)
 
     @app.get("/api/v1/sessions/{session_id}/memory/consolidation")
     def mem_consolidation(session_id: str, limit: int = Query(50, ge=1, le=300)):
-        return consolidation_history(_get_session(session_id), limit=limit)
+        sess = _get_session(session_id)
+        return sess.call(consolidation_history, sess, limit=limit)
 
     # ---------- decisions / metrics ----------
     @app.get("/api/v1/sessions/{session_id}/decisions")
     def session_decisions(session_id: str, limit: int = Query(200, ge=1, le=1000),
                           episode: Optional[int] = None):
-        return decisions(_get_session(session_id), limit=limit, episode=episode)
+        sess = _get_session(session_id)
+        return sess.call(decisions, sess, limit=limit, episode=episode)
 
     @app.get("/api/v1/sessions/{session_id}/metrics")
     def session_metrics(session_id: str):
-        return metrics(_get_session(session_id))
+        sess = _get_session(session_id)
+        return sess.call(metrics, sess)
 
     @app.get("/api/v1/sessions/{session_id}/brain-events")
     def session_brain_events(session_id: str, limit: int = Query(100, ge=1, le=1000),
                              channel: Optional[str] = None,
                              level: Optional[str] = None):
-        return brain_events(_get_session(session_id), limit=limit, channel=channel, level=level)
+        sess = _get_session(session_id)
+        return sess.call(brain_events, sess, limit=limit, channel=channel, level=level)
 
     # ---------- experiments ----------
     @app.post("/api/v1/experiments")

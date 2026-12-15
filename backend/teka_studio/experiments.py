@@ -40,19 +40,18 @@ def _config_for_arm(base: SessionConfig, arm: ArmConfig) -> SessionConfig:
 def _train_arm(brain: BrainHandle, cfg: SessionConfig, episodes: int,
                eval_episodes: int = 20) -> Dict[str, Any]:
     """Train one (config, seed) silently (no event stream) — built on the same
-    CognitiveSession driver so metrics are identical in kind to live sessions."""
+    CognitiveSession driver so metrics are identical in kind to live sessions.
+
+    All Brain access is confined to the session's dedicated thread (SQLite
+    affinity); the greedy evaluation afterwards uses only the agent's Q table
+    and a fresh eval env (runner.evaluate is store-free), so it is thread-safe.
+    """
     from .session import CognitiveSession
 
     sess = CognitiveSession(cfg, brain, StudioSettings(data_dir=Path("/tmp")),
                             persist=False)
     try:
-        for _ in range(episodes):
-            if not sess._in_episode:
-                sess._start_episode()
-            guard = 0
-            while sess._in_episode and guard < cfg.max_steps + 5:
-                sess._run_one_step()
-                guard += 1
+        sess.run_trials(episodes)
         # greedy evaluation — runner.evaluate builds its own fresh eval env
         # from the official "eval-env" seed stream and consumes no agent RNG
         runner = brain.mod("runner")
@@ -60,7 +59,7 @@ def _train_arm(brain: BrainHandle, cfg: SessionConfig, episodes: int,
                                      n_episodes=eval_episodes, base_seed=cfg.seed)
         counts = dict(sess.decision.counts) if sess.decision else {}
         return {
-            "train": sess._episode_summaries,
+            "train": list(sess._episode_summaries),
             "eval": {
                 "mean_return": round(float(eval_stats.mean_return), 4),
                 "std_return": round(float(eval_stats.std_return), 4),
@@ -69,7 +68,7 @@ def _train_arm(brain: BrainHandle, cfg: SessionConfig, episodes: int,
                 "n_episodes": int(eval_stats.n_episodes),
             },
             "decision_counts": counts,
-            "memory": sess._memory_counts(),
+            "memory": sess.call(sess._memory_counts),
             "stage_stats": _stage_means(sess),
         }
     finally:
@@ -184,6 +183,9 @@ def run_experiment(brain: BrainHandle, settings: StudioSettings,
 
 
 def _wilson(brain: BrainHandle, rates: List[float]) -> List[float] | None:
+    """Wilson 95% CI over the SEED-LEVEL binomial: how many seeds reached a
+    train success rate >= 0.9, out of the total seeds. This is intentionally
+    NOT a CI over per-episode successes — the UI labels it accordingly."""
     try:
         metrics = brain.mod("metrics")
         # rates are per-seed means; treat each seed result as one observation

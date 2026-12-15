@@ -20,7 +20,7 @@ REAL mode · offline-first · no LLM required · no GPU · no telemetry
 > an offline-first cognitive architecture (Q(λ)-learning core, 14-stage cognitive loop, four
 > memory systems on SQLite, a central arbitration engine, and metacognition). Studio connects to
 > a *real* Brain execution through a read-only adapter and lets you watch, step, inspect,
-> replay, and experiment — with every claim traceable to a recorded event.
+> and experiment — with every claim traceable to a recorded event.
 
 ---
 
@@ -52,7 +52,7 @@ adapter-derived attributions are flagged `derived`.
    timing, click any stage for its last recorded result. Uninstalled subsystems render as
    *not installed* — never as active.
 2. **GridWorld Lab** — start a real agent (Q-learning / Watkins Q(λ) / random baseline) in the
-   Brain's six validated wall layouts. Step, play, finish episodes, run trials, reset, replay.
+   Brain's six validated wall layouts. Step, play, finish episodes, run trials, reset.
    Environment state vs. agent observation vs. working memory vs. decision, side by side.
    No hardcoded paths, no secret pathfinding — the Brain's own loop decides everything.
 3. **Memory Explorer** — episodic records with `origin / source / validation_status /
@@ -120,7 +120,7 @@ Read the full Phase-0 deliverables in [`docs/`](docs):
 ## Engineering quality
 
 - **Backend:** typed Pydantic schemas, strict bounds on every route, bounded event buffers,
-  per-session JSONL, capability probes with honest degradation, **28 tests** (`pytest backend/tests`)
+  per-session JSONL, capability probes with honest degradation, **33 tests** (`pytest backend/tests`)
   that run the *real* Brain when present.
 - **Frontend:** `strict` TypeScript (`noUnusedLocals`, `noUncheckedIndexedAccess`), zero runtime
   dependencies beyond React + Router, hand-rolled SVG visualizations, keyboard controls,

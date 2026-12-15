@@ -27,6 +27,28 @@ from teka_studio.schemas import SessionConfig  # noqa: E402
 from teka_studio.session import CognitiveSession  # noqa: E402
 
 
+def _collect_memory_final(sess: CognitiveSession) -> dict:
+    """Runs on the session thread — reads the store and memory subsystems."""
+    return {
+        "counts": sess._memory_counts(),
+        "semantic_facts_sample": sess.store.get_facts(limit=12),
+        "episodic_sample": [
+            {
+                "id": e.id, "tag": e.tag, "payload": e.payload,
+                "state_key": e.state_key, "action": e.action,
+                "reward": e.reward, "importance": e.importance,
+                "confidence": e.confidence, "origin": e.origin,
+                "source": e.source, "validation_status": e.validation_status,
+                "temporal_state": e.temporal_state, "occurrences": e.occurrences,
+                "created_at": e.created_at,
+            }
+            for e in sess.episodic.recent(limit=10)],
+        "routines": [r.to_dict() for r in sess.registry.all()],
+        "association_sample": sess.store.get_all_associations(limit=30),
+        "consolidation_history": sess.store.get_consolidation_history(limit=10),
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--episodes", type=int, default=80)
@@ -49,20 +71,20 @@ def main() -> int:
     sess.recorder._buf = __import__("collections").deque(maxlen=500000)
 
     t0 = time.time()
-    for i in range(args.episodes):
-        sess._start_episode() if not sess._in_episode else None
-        guard = 0
-        while sess._in_episode and guard < cfg.max_steps + 5:
-            sess._run_one_step()
-            guard += 1
-        s = sess._episode_summaries[-1]
+    # drive via the public API (all Brain access stays on the session thread)
+    sess.run_trials(args.episodes)
+    print(f"ran {args.episodes} episodes in {time.time()-t0:.1f}s")
+    for s in sess.call(lambda: list(sess._episode_summaries)):
         print(f"episode {s['episode']:3d}  return={s['return']:+8.4f}  "
               f"steps={s['steps']:3d}  success={s['success']}")
-    print(f"ran {args.episodes} episodes in {time.time()-t0:.1f}s")
 
-    # ---- assemble dataset from recorded events ----
+    # ---- assemble dataset from recorded events (read-only, session thread) ----
     events = list(sess.recorder._buf)
-    ep_ids = [s["episode"] for s in sess._episode_summaries]
+    episode_summaries = sess.call(lambda: list(sess._episode_summaries))
+    decision_counts = sess.call(lambda: dict(sess.decision.counts) if sess.decision else {})
+    stage_stats_final = sess.call(lambda: sess.loop.stage_stats.to_dict())
+    memory_final = sess.call(_collect_memory_final, sess)
+    ep_ids = [s["episode"] for s in episode_summaries]
     keep = set(ep_ids[:args.keep_early]) | set(ep_ids[-2:])
     kept = [e for e in events
             if e["kind"] in ("session.created", "episode.started", "episode.finished",
@@ -70,12 +92,12 @@ def main() -> int:
             or ("episode" in e and e["episode"] in keep
                 and e["kind"] in ("cognitive.step", "stage"))]
     # brain.event rows are already tagged with episode when available; keep all
-    decision_counts: dict = {}
+    step_decision_counts: dict = {}
     for e in events:
         if e["kind"] == "cognitive.step":
             src = (e["data"].get("decision") or {}).get("source")
             if src:
-                decision_counts[src] = decision_counts.get(src, 0) + 1
+                step_decision_counts[src] = step_decision_counts.get(src, 0) + 1
 
     dataset = {
         "meta": {
@@ -84,7 +106,9 @@ def main() -> int:
             "generated_at": time.time(),
             "brain_version": brain.version,
             "brain_release": brain.release,
-            "brain_path": brain.source_path,
+            # No absolute build-machine paths in committed artifacts (audit fix):
+            # the version/release pair is the reproducibility-relevant provenance.
+            "brain_source": "external TEKAweb/TEKA-BRAIN checkout",
             "contract_version": "0.1.0",
             "config": cfg.model_dump(),
             "agent": sess.agent.name,
@@ -94,27 +118,10 @@ def main() -> int:
             "disclaimer": "recorded demonstration data: a real TEKA-BRAIN execution "
                           "captured earlier — not live execution",
         },
-        "episode_summaries": sess._episode_summaries,
-        "decision_source_counts": decision_counts,
-        "stage_stats_final": sess.loop.stage_stats.to_dict(),
-        "memory_final": {
-            "counts": sess._memory_counts(),
-            "semantic_facts_sample": sess.store.get_facts(limit=12),
-            "episodic_sample": [
-                {
-                    "id": e.id, "tag": e.tag, "payload": e.payload,
-                    "state_key": e.state_key, "action": e.action,
-                    "reward": e.reward, "importance": e.importance,
-                    "confidence": e.confidence, "origin": e.origin,
-                    "source": e.source, "validation_status": e.validation_status,
-                    "temporal_state": e.temporal_state, "occurrences": e.occurrences,
-                    "created_at": e.created_at,
-                }
-                for e in sess.episodic.recent(limit=10)],
-            "routines": [r.to_dict() for r in sess.registry.all()],
-            "association_sample": sess.store.get_all_associations(limit=30),
-            "consolidation_history": sess.store.get_consolidation_history(limit=10),
-        },
+        "episode_summaries": episode_summaries,
+        "decision_source_counts": step_decision_counts or decision_counts,
+        "stage_stats_final": stage_stats_final,
+        "memory_final": memory_final,
         "events": kept,
     }
 

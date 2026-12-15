@@ -33,11 +33,13 @@ function Shell(): JSX.Element {
   const loc = useLocation();
   const title = TITLES[loc.pathname] ?? "TEKA-BRAIN Studio";
 
-  // keyboard shortcuts: space = play/pause, ←/→ = step backward/forward in the timeline page
+  // keyboard shortcut: space = play/pause (single-step via the on-screen buttons)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      const el = e.target as HTMLElement | null;
+      const tag = el?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" ||
+          tag === "BUTTON" || tag === "A" || el?.isContentEditable) return;
       if (e.code === "Space") {
         e.preventDefault();
         if (state.playing) pause(); else void step(1);
