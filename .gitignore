@@ -22,3 +22,7 @@ data/
 *.pem
 *.key
 .env
+
+# TypeScript incremental build info
+tsx*.tsbuildinfo
+*.tsbuildinfo
