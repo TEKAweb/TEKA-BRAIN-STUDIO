@@ -78,6 +78,29 @@ export default function MemoryExplorerPage(): JSX.Element {
   const memStats = state.snapshot?.memory;
   const demoMem = demo?.memory_final;
 
+  // Uncertainty & Limitations data — real sessions fetch semantic stats + gaps;
+  // demo derives from the recorded memory sample with an honest note.
+  const [unc, setUnc] = useState<Resp>(null);
+  useEffect(() => {
+    if (isReal && sid) {
+      api.semantic(sid, { limit: 1 }).then(setUnc).catch(() => setUnc(null));
+    } else {
+      setUnc(null);
+    }
+  }, [isReal, sid]);
+
+  const nullStages = Object.entries(state.snapshot?.stage_stats ?? {}).length === 0
+    ? [] as string[]
+    : ["perceive", "identify_context", "wm_retrieve", "associative_retrieve", "routine_select",
+       "knowledge_retrieve", "plan", "act", "execute", "observe", "store_experience",
+       "learn_evaluate", "consolidate", "metacognition"]
+        .filter((s) => !(s in (state.snapshot?.stage_stats ?? {})));
+
+  const demoFacts = demoMem?.semantic_facts_sample ?? [];
+  const demoUnverified = demoFacts.filter((f) => f.validation_status === "unverified").length;
+  const demoContradicted = demoFacts.filter(
+    (f) => f.validation_status === "contradicted" || f.superseded_by != null).length;
+
   return (
     <div className="col" style={{ gap: 16 }}>
       <Panel
@@ -107,6 +130,30 @@ export default function MemoryExplorerPage(): JSX.Element {
           </span>
         </div>
       )}
+
+      <Panel
+        title="uncertainty & limitations"
+        sub="what the system knows, what it does not know, and what it cannot determine — epistemic honesty as a product feature"
+      >
+        {isReal && unc ? (
+          <UncertaintyView
+            stats={(unc.stats as Record<string, number> | null) ?? undefined}
+            gaps={(unc.knowledge_gaps as Array<Record<string, unknown>>) ?? []}
+            contradictions={(unc.contradictions as Array<Record<string, unknown>>) ?? []}
+            nullStages={nullStages}
+            wmBounded
+          />
+        ) : (
+          <UncertaintyView
+            stats={{ total: demoFacts.length, unverified: demoUnverified, contradicted: demoContradicted }}
+            gaps={[]}
+            contradictions={demoContradicted > 0 ? [{ note: "contradicted/superseded records exist in the sample" }] : []}
+            nullStages={nullStages}
+            wmBounded
+            demoNote="counts derived from the recorded memory sample of the demo run"
+          />
+        )}
+      </Panel>
 
       <Panel bodyClass="no-pad">
         <div style={{ padding: "12px 14px 0" }}>
@@ -144,6 +191,57 @@ export default function MemoryExplorerPage(): JSX.Element {
           </>
         )}
       </Drawer>
+    </div>
+  );
+}
+
+function UncertaintyView({ stats, gaps, contradictions, nullStages, wmBounded, demoNote }: {
+  stats?: Record<string, number>;
+  gaps: Array<Record<string, unknown>>;
+  contradictions: Array<Record<string, unknown>>;
+  nullStages: string[];
+  wmBounded?: boolean;
+  demoNote?: string;
+}): JSX.Element {
+  const s = stats ?? {};
+  return (
+    <div className="col" style={{ gap: 12 }}>
+      <div className="grid-4">
+        <div className="stat"><div className="k">known facts</div><div className="v">{s.total ?? 0}</div>
+          <div className="s">{s.active !== undefined ? `${s.active} active` : "recorded"}</div></div>
+        <div className="stat"><div className="k">unverified</div><div className="v amber" style={{ color: "var(--amber)" }}>{s.unverified ?? 0}</div>
+          <div className="s">visible hypotheses — never silent guides</div></div>
+        <div className="stat"><div className="k">contradicted</div><div className="v" style={{ color: "var(--err)" }}>{s.contradicted ?? 0}</div>
+          <div className="s">{contradictions.length} rival claim group(s)</div></div>
+        <div className="stat"><div className="k">knowledge gaps</div><div className="v">{gaps.length}</div>
+          <div className="s">low-confidence states, flagged by the Brain</div></div>
+      </div>
+      {gaps.length > 0 && (
+        <div>
+          <div className="faint" style={{ fontSize: 10.5, textTransform: "uppercase", letterSpacing: "0.08em", marginBottom: 4 }}>
+            “not enough evidence to determine this” — the Brain's own gap list
+          </div>
+          <div className="row wrap" style={{ gap: 6 }}>
+            {gaps.slice(0, 8).map((g, i) => (
+              <span key={i} className="badge amber">{String(g.subject ?? JSON.stringify(g)).slice(0, 48)}</span>
+            ))}
+          </div>
+        </div>
+      )}
+      {nullStages.length > 0 && (
+        <div className="row wrap" style={{ gap: 6 }}>
+          <span className="faint" style={{ fontSize: 11 }}>unavailable components:</span>
+          {nullStages.map((n) => <span key={n} className="badge">{n} · not installed</span>)}
+        </div>
+      )}
+      <div className="col" style={{ gap: 4, fontSize: 11.5 }}>
+        <span className="muted">✓ working memory is in-memory by design — its contents have no provenance fields and vanish at session end (shown honestly wherever it appears)</span>
+        <span className="muted">✓ association edges carry weight/support only — the Brain stores no confidence on edges; bars show activation energy, not confidence</span>
+        <span className="muted">✓ confidence semantics differ per store and are always displayed with their real definition — never merged into one fake scale</span>
+        <span className="muted">✓ retrieval-cue audit (“who queried me”) is not recorded by the Brain — marked unavailable, not inferred</span>
+        {wmBounded && <span className="muted">✓ event buffers are bounded; the JSONL per session is the durable record</span>}
+        {demoNote && <span className="faint">{demoNote}</span>}
+      </div>
     </div>
   );
 }
