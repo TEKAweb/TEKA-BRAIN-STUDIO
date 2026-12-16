@@ -2,7 +2,7 @@
 // Node activity comes from actual `stage` events; timing heat from measured
 // duration_ms. Uninstalled subsystems render as "inactive (null stage)".
 import { useMemo, useState } from "react";
-import { Badge, Empty, JsonView, ModeBadge, Panel, Stat, fmt, srcTone } from "../../components/ui";
+import { Badge, Empty, JsonView, ModeBadge, Panel, Stat, StreamStatusBar, fmt, srcTone } from "../../components/ui";
 import { useApp, useSession } from "../../state/app";
 import type { CognitiveStepData, Envelope, StageResultData } from "../../types";
 
@@ -171,6 +171,7 @@ export default function LiveCognitionPage(): JSX.Element {
 
   return (
     <div className="col" style={{ gap: 16 }}>
+      <StreamStatusBar wsStatus={state.wsStatus} dropped={state.droppedNotice} closedNote={state.closedNote} />
       <Panel
         title="cognitive activity map"
         sub="the real 14-stage IntegratedCognitiveLoop — activity comes from actual stage events, timing from measured durations"

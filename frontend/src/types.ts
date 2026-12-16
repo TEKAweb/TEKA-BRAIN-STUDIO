@@ -8,12 +8,22 @@ export type EventKind =
   | "brain.event"
   | "episode.finished"
   | "session.reset"
+  | "session.closed"
   | "trial.summary"
   | "stream.synced"
-  | "stream.ping";
+  | "stream.ping"
+  | "stream.truncated";
+
+export interface StreamTruncatedData {
+  dropped_total: number;
+  resume_from_seq: number;
+  note?: string;
+}
 
 export interface Envelope<T = Record<string, unknown>> {
-  seq: number;
+  // seq is null on WS control frames (stream.truncated) — those are not part
+  // of the per-session event sequence and must never update lastSeq.
+  seq: number | null;
   contract_version: string;
   session_id: string;
   ts: number;
@@ -116,7 +126,11 @@ export interface EpisodeSummary {
 export interface SessionSnapshot {
   session_id: string;
   mode: string;
+  // lifecycle (mission 3.1): starting | active | closing | closed | close_failed
+  state?: string;
   created_at: number;
+  closed_at?: number | null;
+  close_error?: string | null;
   brain_version: string | null;
   brain_release: string | null;
   config: SessionConfig;
@@ -128,6 +142,16 @@ export interface SessionSnapshot {
   stage_stats: Record<string, { calls: number; mean_ms: number }>;
   decision_counts: Record<string, number>;
   memory: { episodic_total: number; semantic_active: number; association_edges: number; wm_size: number };
+  // retention transparency (mission 3.3): lifetime vs retained, never silent
+  retention?: {
+    episode_summaries_retained: number;
+    episode_summaries_discarded: number;
+    decision_records_retained: number;
+    decision_records_discarded: number;
+    cap: number;
+    note: string;
+  };
+  event_retention?: Record<string, unknown>;
   contract_version: string;
 }
 
@@ -186,6 +210,9 @@ export interface Capabilities {
   probes: Record<string, boolean>;
   failures: Record<string, string>;
   wall_layouts: Record<string, { walls: Array<[number, number]>; start: [number, number]; goal: [number, number]; desc: string }>;
+  // bounded-resource report (mission 3.1/3.3) — surfaced on the Settings page
+  limits?: Record<string, number>;
+  session_stats?: Record<string, unknown>;
   privacy: string;
 }
 

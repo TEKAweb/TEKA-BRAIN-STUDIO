@@ -114,19 +114,28 @@ Read the full Phase-0 deliverables in [`docs/`](docs):
   (implemented / partial / proposed / not-yet-possible, with file:line evidence)
 - [EVENT_CONTRACT.md](docs/EVENT_CONTRACT.md) — the proposed event schema (**experimental**)
 - [ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- [API_EXAMPLES.md](docs/API_EXAMPLES.md) — minimal working curl/WS examples for every feature
+- [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) — real failure modes and their fixes
+- [PERFORMANCE.md](docs/PERFORMANCE.md) — measured latency/memory/concurrency numbers + known bottlenecks
+- [AUDIT_REPORT.md](docs/AUDIT_REPORT.md) — independent engineering audit + remediation ledger
 - [GRIDWORLD_FEASIBILITY.md](docs/GRIDWORLD_FEASIBILITY.md)
 - [ROADMAP.md](docs/ROADMAP.md) · [RISK_REGISTER.md](docs/RISK_REGISTER.md)
 
 ## Engineering quality
 
-- **Backend:** typed Pydantic schemas, strict bounds on every route, bounded event buffers,
-  per-session JSONL, capability probes with honest degradation, **33 tests** (`pytest backend/tests`)
-  that run the *real* Brain when present.
+- **Backend:** typed Pydantic schemas, strict bounds on every route, bounded event buffers with
+  visible retention counters, per-session JSONL, deterministic session lifecycle (idempotent
+  close, 409 after close, 429 instead of silent eviction), WebSocket slow-client notices
+  (`stream.truncated`), capability probes with honest degradation, **52 tests**
+  (`pytest backend/tests`) that run the *real* Brain when present (and skip with declared
+  reasons when absent — 18 pass / 34 declared skips with no Brain).
 - **Frontend:** `strict` TypeScript (`noUnusedLocals`, `noUncheckedIndexedAccess`), zero runtime
   dependencies beyond React + Router, hand-rolled SVG visualizations, keyboard controls,
-  responsive down to mobile, dark/light themes, accessible contrast.
-- **CI:** backend tests + frontend typecheck/build + secret scan (`.github/workflows/ci.yml`).
-- The Brain's own 326-test suite is never touched; Studio modifies **zero** core files.
+  responsive down to mobile, dark/light themes, accessible contrast, automatic WebSocket
+  reconnection with REST re-sync and visible drop notices.
+- **CI:** backend tests (with and without the Brain) + frontend typecheck/build + secret scan
+  (`.github/workflows/ci.yml`).
+- The Brain's own test suite is never touched; Studio modifies **zero** core files.
 
 ## Honest limitations (v0.1)
 
@@ -134,6 +143,12 @@ Read the full Phase-0 deliverables in [`docs/`](docs):
   *not yet possible* without core changes — documented, not faked).
 - The Brain has no push-event API: the Studio polls `event_log` in-process and fans events out
   itself; routine-step decision attribution is adapter-derived (flagged).
+- The Brain's `get_events` has no id cursor, so per-step polling cost grows with session
+  length (measured in [PERFORMANCE.md](docs/PERFORMANCE.md); mitigate by resetting long
+  sessions — an upstream `since_id` parameter is requested, not patched).
+- Long-lived sessions grow in memory (Brain-owned decision traces, ~7.4 KB/step measured);
+  adapter-owned lists are capped with visible discard counters; export + fresh session for
+  multi-hundred-episode runs.
 - Cross-machine bitwise replay is not guaranteed (OpenBLAS dispatch — the Brain's E12 forensics).
 - Association edges carry weight/support but no confidence (Brain design); confidence semantics
   differ per store and are displayed with their real definitions.

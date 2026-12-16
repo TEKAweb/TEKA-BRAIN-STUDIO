@@ -7,8 +7,9 @@ under the Studio data dir. The built frontend is served statically when present.
 from __future__ import annotations
 
 import asyncio
+import logging
+import threading
 from contextlib import asynccontextmanager
-from pathlib import Path
 from typing import Any, Dict, Optional
 
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
@@ -28,12 +29,20 @@ from .memory_api import (associations, brain_events, consolidation_history,
                          routines, semantic, skills, working_memory)
 from .schemas import (ExperimentRequest, ResetRequest, SessionConfig,
                       StepRequest, TrialsRequest)
-from .session import CognitiveSession, SessionManager
+from .session import (CognitiveSession, SessionClosedError, SessionLimitError,
+                      SessionManager)
+
+log = logging.getLogger("teka_studio.app")
 
 
 class StudioState:
     brain = None
     sessions: Optional[SessionManager] = None
+
+
+# One CPU-bound experiment at a time (real Brain stacks, real episodes);
+# a concurrent run gets an honest HTTP 409 instead of oversubscribing.
+_experiment_slots = threading.BoundedSemaphore(settings.max_concurrent_experiments)
 
 
 @asynccontextmanager
@@ -43,8 +52,12 @@ async def lifespan(app: FastAPI):
     StudioState.brain = load_brain(settings.brain_path)
     StudioState.sessions = SessionManager(StudioState.brain, settings)
     yield
-    for sid in list(StudioState.sessions.list_ids()):
-        StudioState.sessions.close(sid)
+    # deterministic shutdown: close every session, surface cleanup failures
+    for res in StudioState.sessions.close_all(reason="server shutdown"):
+        if res.get("state") not in ("closed", "not_found"):
+            log.warning("session %s shutdown cleanup: state=%s error=%s",
+                        res.get("session_id"), res.get("state"), res.get("error"))
+    log.info("session stats at shutdown: %s", StudioState.sessions.stats())
 
 
 def create_app() -> FastAPI:
@@ -61,6 +74,16 @@ def create_app() -> FastAPI:
         allow_methods=["GET", "POST"],
         allow_headers=["*"],
     )
+
+    @app.exception_handler(SessionClosedError)
+    async def _closed_handler(_req, exc: SessionClosedError):
+        return JSONResponse(status_code=409,
+                            content={"detail": f"session is closed: {exc}"})
+
+    @app.exception_handler(SessionLimitError)
+    async def _limit_handler(_req, exc: SessionLimitError):
+        return JSONResponse(status_code=429, content={"detail": str(exc)})
+
     _routes(app)
     dist = settings.frontend_dist
     if dist.exists() and (dist / "index.html").exists():
@@ -91,6 +114,15 @@ def _routes(app: FastAPI) -> None:
             "probes": brain.probes if brain else {},
             "failures": brain.failures if brain else {},
             "wall_layouts": wall_layouts(brain) if brain and brain.available else {},
+            "limits": {
+                "max_sessions": settings.max_sessions,
+                "event_buffer_size": settings.event_buffer_size,
+                "ws_queue_size": settings.ws_queue_size,
+                "session_list_cap": settings.session_list_cap,
+                "max_experiment_episodes": settings.max_experiment_episodes,
+                "max_concurrent_experiments": settings.max_concurrent_experiments,
+            },
+            "session_stats": StudioState.sessions.stats() if StudioState.sessions else {},
             "privacy": "no telemetry; no outbound network calls; local-first",
         }
 
@@ -103,6 +135,8 @@ def _routes(app: FastAPI) -> None:
     def create_session(cfg: SessionConfig) -> Dict[str, Any]:
         try:
             sess = StudioState.sessions.create(cfg)
+        except SessionLimitError:
+            raise  # handled by the registered 429 handler
         except Exception as exc:  # noqa: BLE001 — an incompatible Brain must
             # degrade to an honest 503, never a raw 500 (audit fix 2026-12-16).
             raise HTTPException(
@@ -115,7 +149,10 @@ def _routes(app: FastAPI) -> None:
 
     @app.get("/api/v1/sessions")
     def list_sessions() -> Dict[str, Any]:
-        return {"sessions": StudioState.sessions.list_ids()}
+        mgr = StudioState.sessions
+        return {"sessions": mgr.list_ids(),  # ids (back-compat)
+                "details": mgr.details(),
+                "stats": mgr.stats()}
 
     @app.get("/api/v1/sessions/{session_id}")
     def session_snapshot(session_id: str) -> Dict[str, Any]:
@@ -139,8 +176,11 @@ def _routes(app: FastAPI) -> None:
 
     @app.delete("/api/v1/sessions/{session_id}")
     def session_delete(session_id: str) -> Dict[str, Any]:
-        StudioState.sessions.close(session_id)
-        return {"closed": session_id}
+        res = StudioState.sessions.close(session_id)
+        if res.get("state") == "not_found":
+            raise HTTPException(status_code=404, detail="session not found")
+        return {"closed": session_id, "state": res.get("state"),
+                "error": res.get("error")}
 
     # ---------- events ----------
     @app.get("/api/v1/sessions/{session_id}/events")
@@ -150,7 +190,17 @@ def _routes(app: FastAPI) -> None:
         evs = sess.recorder.since(since_seq, limit)
         if kind:
             evs = [e for e in evs if e["kind"] == kind]
-        return {"events": evs, "last_seq": sess.recorder.last_seq}
+        stats = sess.recorder.stats()
+        return {
+            "events": evs,
+            "last_seq": sess.recorder.last_seq,
+            # honest re-sync support: the ring buffer is a window, not the
+            # full history — the JSONL file is the complete record
+            "oldest_seq": stats["oldest_retained_seq"],
+            "buffer_maxlen": stats["buffer_maxlen"],
+            "lifetime_emitted": stats["lifetime_emitted"],
+            "dropped_from_buffer": stats["dropped_from_buffer"],
+        }
 
     @app.websocket("/api/v1/sessions/{session_id}/events/stream")
     async def session_events_stream(ws: WebSocket, session_id: str, since_seq: int = 0):
@@ -161,11 +211,17 @@ def _routes(app: FastAPI) -> None:
         await ws.accept()
         sid, q = await sess.recorder.subscribe()
         try:
-            # replay from the ring buffer first
+            # replay from the ring buffer first (bounded), then live frames
             for ev in sess.recorder.since(since_seq, limit=5000):
                 await ws.send_json(ev)
-            await ws.send_json({"kind": "stream.synced", "last_seq": sess.recorder.last_seq,
-                                "session_id": session_id})
+            stats = sess.recorder.stats()
+            await ws.send_json({
+                "kind": "stream.synced", "last_seq": sess.recorder.last_seq,
+                "session_id": session_id,
+                # honest sync: tell the client if since_seq predates the buffer
+                "oldest_seq": stats["oldest_retained_seq"],
+                "gap": since_seq > 0 and since_seq < (stats["oldest_retained_seq"] or 0),
+            })
             while True:
                 try:
                     ev = await asyncio.wait_for(q.get(), timeout=15.0)
@@ -174,10 +230,16 @@ def _routes(app: FastAPI) -> None:
                                         "last_seq": sess.recorder.last_seq})
                     continue
                 await ws.send_json(ev)
+                if ev.get("kind") == "session.closed":
+                    break  # server-initiated end: client sees the frame, then the close
         except WebSocketDisconnect:
             pass
         finally:
             await sess.recorder.unsubscribe(sid)
+            try:
+                await ws.close()
+            except Exception:  # noqa: BLE001 — already closed by the client
+                pass
 
     # ---------- memory ----------
     # All memory/decision reads touch the Brain's SQLite store, which is
@@ -268,10 +330,19 @@ def _routes(app: FastAPI) -> None:
     # ---------- experiments ----------
     @app.post("/api/v1/experiments")
     def experiments_run(req: ExperimentRequest):
+        if not _experiment_slots.acquire(blocking=False):
+            raise HTTPException(
+                status_code=409,
+                detail=("another experiment is already running (cap: "
+                        f"{settings.max_concurrent_experiments} concurrent); "
+                        "experiments execute real Brain episodes and are "
+                        "serialized on purpose — retry when it finishes"))
         try:
             return run_experiment(StudioState.brain, settings, req)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
+        finally:
+            _experiment_slots.release()
 
     @app.get("/api/v1/experiments")
     def experiments_list():

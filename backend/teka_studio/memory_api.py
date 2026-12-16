@@ -173,11 +173,29 @@ def brain_events(sess: CognitiveSession, *, limit: Optional[int] = None,
 
 
 def metrics(sess: CognitiveSession) -> Dict[str, Any]:
-    """Per-session aggregate metrics computed from real recorded summaries."""
+    """Per-session aggregate metrics computed from real recorded summaries.
+
+    Retention transparency (mission 3.3): metrics are computed over the
+    RETAINED summaries; `retention` reports lifetime vs retained so a capped
+    window is never mistaken for the full history.
+    """
+    retention = {
+        "episode_summaries_retained": len(sess._episode_summaries),
+        "episode_summaries_discarded": sess.discarded_episode_summaries,
+        "episodes_total": len(sess._episode_summaries) + sess.discarded_episode_summaries,
+        "decision_records_retained": len(sess._decision_records),
+        "decision_records_discarded": sess.discarded_decision_records,
+        "cap": sess._list_cap,
+        "note": "episode metrics cover the retained window; discarded counts "
+                "are lifetime totals; Brain-owned policy.traces is never "
+                "mutated by the Studio",
+    }
+    event_retention = sess.recorder.stats()
     sums = sess._episode_summaries
     n = len(sums)
     if n == 0:
-        return {"episodes": 0, "note": "no finished episodes yet"}
+        return {"episodes": 0, "note": "no finished episodes yet",
+                "retention": retention, "event_retention": event_retention}
     successes = [s for s in sums if s["success"]]
     returns = [s["return"] for s in sums]
     steps = [s["steps"] for s in sums]
@@ -199,4 +217,6 @@ def metrics(sess: CognitiveSession) -> Dict[str, Any]:
         "stage_stats": _jsonable(sess.loop.stage_stats.to_dict()),
         "decision_counts": dict(sess.decision.counts) if sess.decision else {},
         "memory": sess._memory_counts(),
+        "retention": retention,
+        "event_retention": event_retention,
     }

@@ -74,3 +74,88 @@ Legend: ✅ done · 📋 planned (next increment) · 🔵 proposed
 | demo regeneration `--episodes 80 --seed 20260314` | 5.25 MB, 11298 events, real learning curve, no path leak |
 | E2E uvicorn smoke test (REAL mode) | health/capabilities/session/step/memory/delete OK |
 | Brain repo modified? | **no** (byte-identical) |
+
+---
+
+# Round 2 — reliability & instrumentation (2026-12-16, same day)
+
+The second mandate (session lifecycle, WebSocket reliability, memory/retention
+transparency, performance, DX, release engineering) is implemented on this branch.
+Statuses below are the P2 items from round 1 plus the new work. Legend: ✅ done ·
+📋 planned · 🔵 proposed.
+
+### ✅ R-10 · Session lifecycle (was P2 item → done)
+- States `starting → active → closing → closed | close_failed` in snapshots and
+  `GET /sessions`; idempotent `close()` that joins in-flight Brain work; use-after-close
+  → **409** (`SessionClosedError`, registered handler); registry cap refusal → **429**
+  (`TEKA_STUDIO_MAX_SESSIONS`, no silent eviction — terminal sessions purged first);
+  cleanup failures observable (`close_error`, manager `cleanup_failures`, shutdown log);
+  `session.closed` emitted before teardown → WS clients get a clean end.
+- **Files:** `session.py`, `app.py`, `config.py` · **Tests:** `TestSessionLifecycle` (8).
+
+### ✅ R-11 · WebSocket reliability (was P2 item → done)
+- `stream.truncated` implemented: on per-client overflow the queue freezes, drops are
+  counted cumulatively, and a `seq: null` notice with `dropped_total` +
+  `resume_from_seq` is guaranteed to be the last frame the slow client reads;
+  `stream.synced` now reports `oldest_seq` + `gap`; guaranteed unsubscribe/close;
+  loop-agnostic registry lock.
+- **Files:** `events.py`, `app.py` · **Tests:** `TestWebSocketReliability` (6 incl.
+  overflow, ordering, two-client, 4404, disconnect slot cleanup, server close).
+
+### ✅ R-12 · Transparent retention (was P2 item → done)
+- Ring buffer: `lifetime_emitted` vs `retained` vs `dropped_from_buffer` +
+  `oldest_retained_seq`, exposed via `recorder.stats()` → snapshots, `/metrics`, and
+  the events endpoint (`oldest_seq` lets clients detect ring-buffer gaps honestly).
+- Adapter-owned lists capped (`TEKA_STUDIO_SESSION_LIST_CAP`, default 20000) with
+  visible discard counters; metrics state their window; lifetime totals preserved.
+  Brain-owned `policy.traces` deliberately never mutated (R14 quantified instead).
+- **Files:** `events.py`, `session.py`, `memory_api.py`, `app.py` · **Tests:**
+  `TestRecorderReliability`, `TestRetentionTransparency`.
+
+### ✅ R-13 · Frontend stream reliability
+- Auto-reconnect (5 attempts, capped backoff, resync from `lastSeqRef`), REST backfill
+  of the missed window on `stream.truncated` + amber banner (never silent),
+  `session.closed` → "closed by server" note, stream status bar on Live + Timeline,
+  retention labels, server limits/session stats on Settings.
+- **Files:** `state/app.tsx`, `ui.tsx`, 3 pages, `types.ts` · **Verification:** strict
+  TS build clean; behavior end-to-end via backend WS tests.
+
+### ✅ R-14 · Performance measurements + bottleneck analysis
+- `scripts/perf_probe.py` + `docs/PERFORMANCE.md`: step p50 1.21 ms / p95 1.67 ms;
+  soak 60 eps = 43.8 s, RSS +58 MB (Brain-owned traces, ~7.4 KB/step); ring held
+  20,000 of 110,653 events; replay 20k = 4.1 ms; 4 concurrent sessions = 518 steps/s,
+  0 errors; experiments time/RSS stable.
+- **Bottleneck #1 (root-caused in Brain source):** `get_events` has no id cursor —
+  `ORDER BY ts DESC LIMIT 1000` per poll once the log exceeds 1000 rows. Not patched
+  (Brain core untouched); mitigation documented; upstream request = R13 in
+  RISK_REGISTER. **Bottleneck #2:** Brain-owned trace memory growth (R14).
+
+### ✅ R-15 · DX & release engineering
+- `docs/API_EXAMPLES.md` (curl/WS/Python examples for every feature),
+  `docs/TROUBLESHOOTING.md` (verified failure modes incl. 429/409/503/404 semantics),
+  `scripts/smoke.sh` (REAL + honest DEMO, bare-checkout runnable),
+  `docs/RELEASE_NOTES_v0.1.0.md` with maintainer checklist. Version consistency
+  verified (backend 0.1.0 = package = frontend; contract 0.1.0).
+- **Bonus bug found & fixed:** the test suite only collected when the editable pip
+  install existed — `sys.path` pointed at `backend/backend` from a bare checkout.
+  The whole suite now runs without any install (verified by running it that way).
+
+## Verification record (post-round-2)
+
+| Check | Command | Result |
+| --- | --- | --- |
+| Backend suite (Brain present) | `TEKA_BRAIN_PATH=… python3 -m pytest backend/tests` | **52 passed** |
+| Backend suite (bare, no Brain) | `python3 -m pytest backend/tests` | **18 passed, 34 skipped** (declared) |
+| Bare-checkout suite (no pip install) | as above, after sandbox wiped the editable install | passes (proves the fix) |
+| Frontend | `npm ci && npm run build` | clean (strict TS) |
+| REAL smoke | `bash scripts/smoke.sh` | PASSED |
+| DEMO smoke | `SMOKE_MODE=demo bash scripts/smoke.sh` | PASSED (0/20 probes, honest) |
+| Performance | `python3 scripts/perf_probe.py` | recorded in `docs/PERFORMANCE.md` |
+| Brain core | `git status` in Brain checkout | byte-identical |
+
+## Still open (honest ledger)
+
+📋 CI job regenerating + integrity-checking the demo dataset on the pinned seed ·
+📋 frontend unit tests · 🔵 replay UI · 🔵 `unavailable_reason` · 🔵 upstream Brain
+`get_events(since_id=…)` · 🔵 queued/async experiment runner (current: serialized, 409
+when busy) · 🔵 in-app session recording browser (JSONL export exists via the file).

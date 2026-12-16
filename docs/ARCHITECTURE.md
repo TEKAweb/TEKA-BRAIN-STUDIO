@@ -38,8 +38,8 @@ directly — only event envelopes and API responses.
 | `teka_studio/config.py` | `StudioSettings` (env-overridable): `TEKA_BRAIN_PATH`, data dir, buffer caps, host/port, CORS for dev |
 | `teka_studio/brain_loader.py` | locates & imports `teka_brain` safely (env path → installed package → vendored location), probes every capability the Studio uses, reports failures per-component |
 | `teka_studio/schemas.py` | Pydantic models: `SessionConfig`, `StepRequest`, snapshots, event envelope — single source of truth for the API |
-| `teka_studio/events.py` | `EventRecorder`: monotonic `seq`, bounded ring buffer, per-session JSONL, async broadcast hub with bounded per-client queues (slow clients are dropped, counted, and re-sync via REST `since_seq`) |
-| `teka_studio/session.py` | `CognitiveSession`: builds the full cognitive stack from public constructors, drives `run_step_cycle` step-by-step (mirroring the Brain's own `run_episode` sequence exactly), serializes `CycleContext` → `cognitive.step` envelopes, polls native `event_log` |
+| `teka_studio/events.py` | `EventRecorder`: monotonic `seq`, bounded ring buffer (with lifetime-vs-retained stats), per-session JSONL, async broadcast hub with bounded per-client queues — slow clients are frozen with a `stream.truncated` notice (`resume_from_seq`) and re-sync via REST `since_seq`; recorder close is idempotent and post-close emits are counted |
+| `teka_studio/session.py` | `CognitiveSession`: builds the full cognitive stack from public constructors, drives `run_step_cycle` step-by-step (mirroring the Brain's own `run_episode` sequence exactly), serializes `CycleContext` → `cognitive.step` envelopes, polls native `event_log`. Explicit lifecycle (`starting → active → closing → closed | close_failed`), idempotent close that waits for in-flight Brain work (no use-after-close), observable cleanup failures, transparent retention caps on adapter-owned lists |
 | `teka_studio/memory_api.py` | read-only serializers over `MemoryStore` getters (params validated, limits capped) |
 | `teka_studio/experiments.py` | `ExperimentRunner`: arms × seeds × episodes with per-mechanism/memory toggles, real statistics via `teka_brain.learning.rl.metrics`, JSON/CSV export |
 | `teka_studio/demo.py` | loads the committed demo dataset (a **recorded real run**) and serves it with `mode: demo` framing |
@@ -79,7 +79,32 @@ structured; a graph/chart library would add weight without honesty value.
   presents itself as live execution; the UI shows "recorded demonstration data".
 - Mode is decided by the backend's capability probe + the user's explicit override in Settings.
 
-## 5. Storage & safety
+## 5. Session lifecycle, retention & failure semantics (2026-12-16)
+
+- **Lifecycle:** every session reports `starting → active → closing → closed |
+  close_failed` in its snapshot and in `GET /api/v1/sessions` (`details`). `close()`
+  is idempotent, emits `session.closed` for live stream clients, waits for in-flight
+  Brain work (the session executor is serial), closes the SQLite store on the session
+  thread, and records any cleanup failure in `close_error` + the manager's
+  `cleanup_failures` — teardown problems are observable, never swallowed.
+- **Bounded registry:** `TEKA_STUDIO_MAX_SESSIONS` (default 16). Terminal-state
+  sessions are purged on demand; beyond the cap creation is REFUSED with HTTP 429 —
+  the Studio never silently evicts a session a client may be watching.
+- **Use-after-close:** operations on closed sessions raise/return HTTP 409
+  (`SessionClosedError`); queued work that races a close fails loudly instead of
+  touching a torn-down store.
+- **Retention (transparent):** the event ring buffer is capped (default 20,000;
+  `lifetime_emitted` / `retained` / `dropped_from_buffer` reported in snapshots,
+  `/metrics`, and the events endpoint). Adapter-owned mirrors (`_episode_summaries`,
+  `_decision_records`) are capped (`TEKA_STUDIO_SESSION_LIST_CAP`, default 20,000)
+  with visible discard counters; metrics state which window they cover. Brain-owned
+  `policy.traces` is never mutated by the Studio (measured growth: see
+  `docs/PERFORMANCE.md`).
+- **Concurrency:** experiments are serialized (`409` when one is already running);
+  each session owns one worker thread (SQLite affinity); WebSocket clients are
+  bounded and cannot block cognition.
+
+## 6. Storage & safety
 
 - Session data: `data/sessions/<id>/events.jsonl` (bounded per session; delete the folder to
   remove a recording — no in-app deletion UI in v0.1). Experiments: `data/experiments/<id>.json`.

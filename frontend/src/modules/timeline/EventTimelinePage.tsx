@@ -1,6 +1,6 @@
 // Event Timeline — chronological explorer over the real event stream.
 import { useMemo, useState } from "react";
-import { Badge, Empty, JsonView, ModeBadge, Panel, Stat, fmt } from "../../components/ui";
+import { Badge, Empty, JsonView, ModeBadge, Panel, Stat, StreamStatusBar, fmt } from "../../components/ui";
 import { useApp, useSession, episodeSummariesFrom } from "../../state/app";
 import type { Envelope, EpisodeSummary } from "../../types";
 
@@ -82,8 +82,11 @@ export default function EventTimelinePage(): JSX.Element {
 
   return (
     <div className="col" style={{ gap: 16 }}>
+      <StreamStatusBar wsStatus={state.wsStatus} dropped={state.droppedNotice} closedNote={state.closedNote} />
       <div className="grid-4">
-        <Stat k="events in buffer" v={state.events.length} s={`seq up to ${state.lastSeq}`} tone="blue" />
+        <Stat k="events in buffer" v={state.events.length}
+              s={`seq up to ${state.lastSeq} · client window: last ${4000}, server ring: bounded, JSONL: complete`}
+              tone="blue" />
         <Stat k="cognitive steps" v={counts["cognitive.step"] ?? 0} />
         <Stat k="brain-native events" v={counts["brain.event"] ?? 0} s="from the Brain's own event_log" />
         <Stat k="finished episodes" v={summaries.length} />
@@ -142,7 +145,7 @@ export default function EventTimelinePage(): JSX.Element {
             </tr></thead>
             <tbody>
               {[...filtered].reverse().slice(0, 300).map((e) => (
-                <tr key={e.seq} style={{ cursor: "pointer" }} onClick={() => setDetail(e)}>
+                <tr key={e.seq ?? `c-${e.ts}`} style={{ cursor: "pointer" }} onClick={() => setDetail(e)}>
                   <td className="mono faint">{e.seq}</td>
                   <td><Badge tone={e.kind === "brain.event" ? "violet" : e.kind === "cognitive.step" ? "blue" : undefined}>{e.kind}</Badge></td>
                   <td>{e.origin === "brain" ? <Badge tone="violet">brain</Badge> : <Badge>adapter</Badge>}</td>

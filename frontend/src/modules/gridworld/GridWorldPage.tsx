@@ -98,10 +98,10 @@ export default function GridWorldPage(): JSX.Element {
   useEffect(() => {
     let lastBoundary = -1;
     for (const ev of state.events) {
-      if (ev.kind === "episode.started") lastBoundary = ev.seq;
+      if (ev.kind === "episode.started") lastBoundary = ev.seq ?? -1;
     }
     trailRef.current = steps
-      .filter((s) => s.seq > lastBoundary)
+      .filter((s) => (s.seq ?? -1) > lastBoundary)
       .map((s) => s.data.env.pos);
   }, [steps, state.events]);
 
@@ -269,7 +269,7 @@ export default function GridWorldPage(): JSX.Element {
                 <ObsView data={last.data} />
               ) : <Empty>no step observed yet</Empty>)}
               {tab === "decision" && (last ? (
-                <DecisionMini data={last.data} seq={last.seq} derived={last.derived === true} />
+                <DecisionMini data={last.data} seq={last.seq ?? 0} derived={last.derived === true} />
               ) : <Empty>no decision observed yet</Empty>)}
               {tab === "memory" && (last ? <WmView data={last.data} /> : <Empty>—</Empty>)}
               {tab === "episodes" && <EpisodesView summaries={summaries} />}

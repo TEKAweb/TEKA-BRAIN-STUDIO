@@ -29,4 +29,4 @@ tsx*.tsbuildinfo
 
 
 # local Brain checkout for tests/dev (never commit the engine)
-brain-src/
+brain-src

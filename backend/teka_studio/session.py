@@ -25,6 +25,24 @@ from .events import EventRecorder
 from .schemas import SessionConfig
 
 
+class SessionClosedError(RuntimeError):
+    """Raised when an operation targets a session that is closing/closed."""
+
+
+class SessionLimitError(RuntimeError):
+    """Raised when creating a session would exceed the configured cap."""
+
+
+# Lifecycle states (reported verbatim in snapshots and manager details):
+#   starting → active → closing → closed | close_failed
+SESSION_ACTIVE = "active"
+SESSION_CLOSED = "closed"
+SESSION_CLOSE_FAILED = "close_failed"
+SESSION_CLOSING = "closing"
+SESSION_STARTING = "starting"
+_TERMINAL_STATES = (SESSION_CLOSED, SESSION_CLOSE_FAILED)
+
+
 def _jsonable(x: Any) -> Any:
     """Best-effort JSON-safety for observed Brain objects (no invention)."""
     if x is None or isinstance(x, (str, int, float, bool)):
@@ -79,8 +97,28 @@ class CognitiveSession:
         )
         self._exec = ThreadPoolExecutor(max_workers=1,
                                         thread_name_prefix=f"cog-{self.id[2:]}")
+        # --- lifecycle (mission 3.1) --------------------------------------
+        # starting → active → closing → closed | close_failed. `close()` is
+        # idempotent, waits for in-flight Brain work (no use-after-close),
+        # and every cleanup failure is recorded, never silently swallowed.
+        self._lifecycle_state = SESSION_STARTING
+        self._closed_at: Optional[float] = None
+        self.close_error: Optional[str] = None
+        self._close_once = threading.Lock()
+        # --- transparent retention for adapter-owned lists (mission 3.3) ---
+        # The Brain's own policy.traces is NEVER mutated by the Studio; these
+        # caps apply only to adapter-side mirrors. Discards are counted and
+        # reported in the snapshot and /metrics — never silent.
+        self._list_cap = settings.session_list_cap
+        self.discarded_episode_summaries = 0
+        self.discarded_decision_records = 0
         # build the cognitive stack ON the session thread (SQLite affinity)
         self._exec.submit(self._init_stack).result()
+        self._lifecycle_state = SESSION_ACTIVE
+
+    @property
+    def state(self) -> str:
+        return self._lifecycle_state
 
     # ------------------------------------------------------------------
     # stack construction (public constructors only)
@@ -208,7 +246,15 @@ class CognitiveSession:
         self._emit_created()
 
     def submit(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Future:
-        """Schedule ``fn(*args, **kwargs)`` on this session's Brain thread."""
+        """Schedule ``fn(*args, **kwargs)`` on this session's Brain thread.
+
+        Raises SessionClosedError once close() has begun — never silently
+        queues work against a torn-down stack.
+        """
+        if self._lifecycle_state in (SESSION_CLOSING, *_TERMINAL_STATES):
+            raise SessionClosedError(
+                f"session {self.id} is {self._lifecycle_state}"
+                + (f" ({self.close_error})" if self.close_error else ""))
         return self._exec.submit(self._guarded, fn, args, kwargs)
 
     def call(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -217,6 +263,10 @@ class CognitiveSession:
 
     def _guarded(self, fn: Callable[..., Any], args: tuple, kwargs: dict) -> Any:
         with self._lock:
+            if self._lifecycle_state in (SESSION_CLOSING, *_TERMINAL_STATES):
+                # close() raced a queued task: fail loudly, do not touch the
+                # closed store.
+                raise SessionClosedError(f"session {self.id} is {self._lifecycle_state}")
             return fn(*args, **kwargs)
 
     # ------------------------------------------------------------------
@@ -339,6 +389,9 @@ class CognitiveSession:
             if decision_record is not None:
                 self._decision_records.append({
                     "episode": self._episode_idx, **decision_record})
+                if len(self._decision_records) > self._list_cap:
+                    self._decision_records.pop(0)
+                    self.discarded_decision_records += 1
         summary = {
             "episode": self._episode_idx,
             "return": round(self._total_return, 4),
@@ -349,6 +402,10 @@ class CognitiveSession:
             "decision": decision_record,
         }
         self._episode_summaries.append(summary)
+        if len(self._episode_summaries) > self._list_cap:
+            # transparent retention: drop the OLDEST, count the discard
+            self._episode_summaries.pop(0)
+            self.discarded_episode_summaries += 1
         self.recorder.emit("episode.finished", summary, episode=self._episode_idx)
         self.loop.episodes_done += 1
         self.agent.end_episode()
@@ -525,7 +582,10 @@ class CognitiveSession:
         return {
             "session_id": self.id,
             "mode": "real",
+            "state": self._lifecycle_state,
             "created_at": self.created_at,
+            "closed_at": self._closed_at,
+            "close_error": self.close_error,
             "brain_version": self.brain.version,
             "brain_release": self.brain.release,
             "config": self.cfg.model_dump(),
@@ -540,56 +600,164 @@ class CognitiveSession:
                 "last_action": self._last_action,
             },
             "counters": {"steps_total": self._steps_total,
-                         "episodes_done": len(self._episode_summaries)},
+                         "episodes_done": len(self._episode_summaries)
+                         + self.discarded_episode_summaries},
+            # transparent retention (mission 3.3): lifetime vs retained, never silent
+            "retention": {
+                "episode_summaries_retained": len(self._episode_summaries),
+                "episode_summaries_discarded": self.discarded_episode_summaries,
+                "decision_records_retained": len(self._decision_records),
+                "decision_records_discarded": self.discarded_decision_records,
+                "cap": self._list_cap,
+                "note": "adapter-side lists are capped; Brain-owned policy.traces "
+                        "is never mutated by the Studio",
+            },
+            "event_retention": self.recorder.stats(),
             "stage_stats": _jsonable(self.loop.stage_stats.to_dict()),
             "decision_counts": dict(self.decision.counts) if self.decision else {},
             "memory": self._memory_counts(),
             "contract_version": "0.1.0",
         }
 
-    def close(self) -> None:
-        # Close the store on the Brain thread (SQLite affinity), then stop.
+    def close(self, *, reason: str = "explicit") -> Dict[str, Any]:
+        """Deterministic, idempotent teardown.
+
+        Emits ``session.closed`` (so live WS clients learn the stream has
+        ended), waits for in-flight Brain work on the session thread, closes
+        the store on that same thread (SQLite affinity), then closes the
+        recorder. Cleanup failures are recorded in ``close_error`` and the
+        state becomes ``close_failed`` — they are never silently swallowed.
+        """
+        with self._close_once:
+            if self._lifecycle_state in _TERMINAL_STATES:
+                return {"session_id": self.id, "state": self._lifecycle_state,
+                        "error": self.close_error}
+            self._lifecycle_state = SESSION_CLOSING
         try:
-            self._exec.submit(self._close_store).result(timeout=10)
-        except Exception:  # noqa: BLE001
+            self.recorder.emit("session.closed", {"reason": reason})
+        except Exception:  # noqa: BLE001 — teardown continues regardless
             pass
-        self._exec.shutdown(wait=False)
-        self.recorder.close()
+        err: Optional[str] = None
+        try:
+            self._exec.submit(self._close_store).result(timeout=30)
+        except Exception as exc:  # noqa: BLE001 — observable cleanup failure
+            err = f"store close: {type(exc).__name__}: {exc}"
+        self._exec.shutdown(wait=True)  # no use-after-close: join stragglers
+        try:
+            self.recorder.close()
+        except Exception as exc:  # noqa: BLE001
+            err = err or f"recorder close: {type(exc).__name__}: {exc}"
+        with self._close_once:
+            self._closed_at = time.time()
+            if err is None:
+                self._lifecycle_state = SESSION_CLOSED
+            else:
+                self.close_error = err
+                self._lifecycle_state = SESSION_CLOSE_FAILED
+        return {"session_id": self.id, "state": self._lifecycle_state, "error": self.close_error}
 
     def _close_store(self) -> None:
-        try:
-            self.store.close()
-        except Exception:  # noqa: BLE001
-            pass
+        self.store.close()
 
 
 class SessionManager:
-    """Bounded registry of live sessions (no uncontrolled growth)."""
+    """Thread-safe, bounded registry of live sessions.
 
-    def __init__(self, brain: BrainHandle, settings: StudioSettings, max_sessions: int = 16):
+    Policy (mission 3.1): the registry never exceeds ``max_sessions`` live
+    sessions. Terminal-state sessions are purged first; when the cap is
+    still reached, creation is REFUSED (HTTP 429) — the Studio never
+    silently evicts a session a client may be watching. Deletion waits for
+    in-flight work (the session executor is serial), so a concurrent step
+    and delete can never race the store. Every cleanup failure is counted
+    and observable via ``stats()``.
+    """
+
+    def __init__(self, brain: BrainHandle, settings: StudioSettings,
+                 max_sessions: Optional[int] = None):
+        import time as _time
+        self._time = _time
         self.brain = brain
         self.settings = settings
-        self.max_sessions = max_sessions
+        self.max_sessions = max_sessions if max_sessions is not None else settings.max_sessions
         self._sessions: Dict[str, CognitiveSession] = {}
+        self._mu = threading.Lock()
+        self.created_total = 0
+        self.rejected_total = 0
+        self.closed_total = 0
+        self.close_failed_total = 0
+        self.cleanup_failures: List[Dict[str, Any]] = []
 
     def create(self, cfg: SessionConfig) -> CognitiveSession:
         if not self.brain.available:
             raise RuntimeError("brain unavailable — real sessions require teka_brain")
-        if len(self._sessions) >= self.max_sessions:
-            # evict the oldest session (bounded registry)
-            oldest = next(iter(self._sessions))
-            self.close(oldest)
-        sess = CognitiveSession(cfg, self.brain, self.settings)
-        self._sessions[sess.id] = sess
-        return sess
+        with self._mu:
+            self._purge_terminal_locked()
+            if len(self._sessions) >= self.max_sessions:
+                self.rejected_total += 1
+                raise SessionLimitError(
+                    f"session limit reached ({self.max_sessions} live sessions); "
+                    "DELETE /api/v1/sessions/{id} for one you no longer need — "
+                    "the Studio refuses instead of silently evicting a session "
+                    "you may be watching")
+            sess = CognitiveSession(cfg, self.brain, self.settings)
+            self._sessions[sess.id] = sess
+            self.created_total += 1
+            return sess
+
+    def _purge_terminal_locked(self) -> None:
+        for sid in [sid for sid, s in self._sessions.items()
+                    if s.state in _TERMINAL_STATES]:
+            del self._sessions[sid]
 
     def get(self, session_id: str) -> Optional[CognitiveSession]:
-        return self._sessions.get(session_id)
+        with self._mu:
+            return self._sessions.get(session_id)
 
-    def close(self, session_id: str) -> None:
-        sess = self._sessions.pop(session_id, None)
-        if sess is not None:
-            sess.close()
+    def close(self, session_id: str, *, reason: str = "explicit") -> Dict[str, Any]:
+        """Pop + close one session. Deterministic under concurrency: the pop
+        is atomic, the close waits for in-flight Brain work."""
+        with self._mu:
+            sess = self._sessions.pop(session_id, None)
+        if sess is None:
+            return {"session_id": session_id, "state": "not_found", "error": None}
+        return self._close_popped(session_id, sess, reason)
+
+    def close_all(self, *, reason: str = "server shutdown") -> List[Dict[str, Any]]:
+        with self._mu:
+            items = list(self._sessions.items())
+            self._sessions.clear()
+        return [self._close_popped(sid, sess, reason) for sid, sess in items]
+
+    def _close_popped(self, sid: str, sess: CognitiveSession,
+                      reason: str) -> Dict[str, Any]:
+        res = sess.close(reason=reason)
+        with self._mu:
+            if res["state"] in (SESSION_CLOSED, SESSION_CLOSE_FAILED):
+                self.closed_total += 1
+            if res["state"] == SESSION_CLOSE_FAILED:
+                self.close_failed_total += 1
+                self.cleanup_failures.append({
+                    "session_id": sid, "at": self._time.time(),
+                    "error": res["error"]})
+        return {"session_id": sid, **res}
 
     def list_ids(self) -> List[str]:
-        return list(self._sessions.keys())
+        with self._mu:
+            return list(self._sessions.keys())
+
+    def details(self) -> List[Dict[str, Any]]:
+        with self._mu:
+            return [{"id": s.id, "state": s.state, "created_at": s.created_at}
+                    for s in self._sessions.values()]
+
+    def stats(self) -> Dict[str, Any]:
+        with self._mu:
+            return {
+                "live": len(self._sessions),
+                "max_sessions": self.max_sessions,
+                "created_total": self.created_total,
+                "rejected_total": self.rejected_total,
+                "closed_total": self.closed_total,
+                "close_failed_total": self.close_failed_total,
+                "cleanup_failures": list(self.cleanup_failures),
+            }

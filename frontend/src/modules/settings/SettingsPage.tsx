@@ -58,11 +58,33 @@ export default function SettingsPage(): JSX.Element {
 
       <Panel title="session data" sub="everything stays on this machine">
         <div className="kv" style={{ marginBottom: 12 }}>
-          <dt>active session</dt><dd>{state.sessionId ?? "—"}</dd>
-          <dt>buffered events</dt><dd>{state.events.length} (ring buffer, bounded)</dd>
+          <dt>active session</dt><dd>{state.sessionId ?? "—"}{state.snapshot?.state ? ` (${state.snapshot.state})` : ""}</dd>
+          <dt>buffered events</dt><dd>{state.events.length} (client window — the JSONL file keeps the complete record)</dd>
           <dt>durable record</dt><dd>data/sessions/&lt;id&gt;/events.jsonl on the backend host</dd>
           <dt>demo dataset</dt><dd>{demo?.meta ? `${demo.meta.episodes} recorded episodes · brain ${demo.meta.brain_release ?? "?"}` : "not loaded"}</dd>
         </div>
+        {caps?.limits && (
+          <div className="kv" style={{ marginBottom: 12 }}>
+            <dt>server limits</dt>
+            <dd className="mono" style={{ fontSize: 11.5 }}>
+              sessions ≤ {caps.limits.max_sessions} · event ring ≤ {caps.limits.event_buffer_size} ·
+              ws queue ≤ {caps.limits.ws_queue_size} · adapter list cap {caps.limits.session_list_cap} ·
+              experiment ≤ {caps.limits.max_experiment_episodes} episodes ({caps.limits.max_concurrent_experiments} concurrent)
+            </dd>
+          </div>
+        )}
+        {caps?.session_stats && (
+          <div className="kv" style={{ marginBottom: 12 }}>
+            <dt>session manager</dt>
+            <dd className="mono" style={{ fontSize: 11.5 }}>
+              live {String(caps.session_stats.live ?? "—")}/{String(caps.session_stats.max_sessions ?? "—")} ·
+              created {String(caps.session_stats.created_total ?? 0)} ·
+              rejected {String(caps.session_stats.rejected_total ?? 0)} ·
+              closed {String(caps.session_stats.closed_total ?? 0)} ·
+              cleanup failures {String(caps.session_stats.close_failed_total ?? 0)}
+            </dd>
+          </div>
+        )}
         <div className="row wrap" style={{ gap: 10 }}>
           <button className="btn" onClick={() => void reset(false)}>full reset (fresh memory)</button>
           <button className="btn" onClick={() => void reset(true)}>reset environment (keep memory)</button>

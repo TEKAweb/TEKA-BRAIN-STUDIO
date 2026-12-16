@@ -7,11 +7,13 @@ import {
 import { api, wsUrl } from "../api/client";
 import type {
   Capabilities, DemoDataset, Envelope, EpisodeSummary, SessionConfig, SessionSnapshot,
+  StreamTruncatedData,
 } from "../types";
 
 const MAX_EVENTS = 4000;
 
 export type Mode = "real" | "demo";
+export type WsStatus = "off" | "connecting" | "live" | "down";
 
 export interface AppSettings {
   theme: "dark" | "light";
@@ -84,6 +86,12 @@ export interface SessionState {
   playing: boolean;
   busy: boolean;
   error: string | null;
+  // --- stream reliability (mission 3.2) ---
+  wsStatus: WsStatus;
+  /** non-null when the server reported dropped frames for this client */
+  droppedNotice: { dropped: number; resumeFrom: number } | null;
+  /** non-null after the server sent session.closed */
+  closedNote: string | null;
 }
 
 interface SessionApi {
@@ -106,11 +114,13 @@ export function useSession(): SessionApi {
   return ctx;
 }
 
-/** Merge a batch of envelopes, deduplicating by seq (WS + REST double-delivery). */
+/** Merge a batch of envelopes, deduplicating by seq (WS + REST double-delivery).
+ * Control frames (seq: null) never enter the event list. */
 function mergeEvents(prev: Envelope[], batch: Envelope[]): Envelope[] {
-  if (batch.length === 0) return prev;
-  const maxPrev = prev.length ? prev[prev.length - 1]!.seq : 0;
-  const fresh = batch.filter((e) => e.seq > maxPrev);
+  const live = batch.filter((e) => typeof e.seq === "number");
+  if (live.length === 0) return prev;
+  const maxPrev = prev.length ? prev[prev.length - 1]!.seq! : 0;
+  const fresh = live.filter((e) => (e.seq as number) > maxPrev);
   const merged = [...prev, ...fresh];
   return merged.length > MAX_EVENTS ? merged.slice(merged.length - MAX_EVENTS) : merged;
 }
@@ -126,8 +136,12 @@ export function SessionProvider({ children }: { children: ReactNode }): JSX.Elem
   const [state, setState] = useState<SessionState>({
     mode, sessionId: null, snapshot: null, events: [], lastSeq: 0,
     playing: false, busy: false, error: null,
+    wsStatus: "off", droppedNotice: null, closedNote: null,
   });
   const wsRef = useRef<WebSocket | null>(null);
+  const lastSeqRef = useRef(0);
+  const reconnectTimer = useRef<number | null>(null);
+  const serverClosedRef = useRef(false);
   const playTimer = useRef<number | null>(null);
   const demoCursor = useRef(0);
   const demoReturn = useRef(0);
@@ -142,7 +156,14 @@ export function SessionProvider({ children }: { children: ReactNode }): JSX.Elem
     setState({
       mode, sessionId: null, snapshot: null, events: [], lastSeq: 0,
       playing: false, busy: false, error: null,
+      wsStatus: "off", droppedNotice: null, closedNote: null,
     });
+    lastSeqRef.current = 0;
+    serverClosedRef.current = false;
+    if (reconnectTimer.current !== null) {
+      window.clearTimeout(reconnectTimer.current);
+      reconnectTimer.current = null;
+    }
     demoCursor.current = 0;
     demoReturn.current = 0;
     demoSteps.current = 0;
@@ -154,9 +175,18 @@ export function SessionProvider({ children }: { children: ReactNode }): JSX.Elem
       window.clearInterval(playTimer.current);
       playTimer.current = null;
     }
-    wsRef.current?.close();
-    wsRef.current = null;
+    const ws = wsRef.current;
+    wsRef.current = null; // null FIRST so onclose never schedules a reconnect
+    ws?.close();
   }, [mode]);
+
+  // unmount: stop timers, close the socket (no reconnect from a dead page)
+  useEffect(() => () => {
+    if (reconnectTimer.current !== null) window.clearTimeout(reconnectTimer.current);
+    const ws = wsRef.current;
+    wsRef.current = null;
+    ws?.close();
+  }, []);
 
   const patch = useCallback((p: Partial<SessionState>) => {
     setState((s) => ({ ...s, ...p }));
@@ -252,20 +282,82 @@ export function SessionProvider({ children }: { children: ReactNode }): JSX.Elem
   }, [demo, patch, state.events]);
 
   // ------------------------------ REAL controller ------------------------------
-  const openWs = useCallback((sessionId: string, sinceSeq: number) => {
-    wsRef.current?.close();
+  const MAX_WS_ATTEMPTS = 5;
+
+  const openWs = useCallback((sessionId: string, sinceSeq: number, attempt = 0) => {
+    if (reconnectTimer.current !== null) {
+      window.clearTimeout(reconnectTimer.current);
+      reconnectTimer.current = null;
+    }
+    const prev = wsRef.current;
+    wsRef.current = null;
+    prev?.close();
+    patch({ wsStatus: attempt === 0 ? "connecting" : "down" });
     try {
       const ws = new WebSocket(wsUrl(sessionId, sinceSeq));
+      ws.onopen = () => {
+        if (wsRef.current === ws) patch({ wsStatus: "live" });
+      };
       ws.onmessage = (m) => {
         try {
           const ev = JSON.parse(m.data as string) as Envelope;
           if (ev.kind === "stream.synced" || ev.kind === "stream.ping") return;
-          setState((s) => ({ ...s, events: mergeEvents(s.events, [ev]), lastSeq: ev.seq }));
+          if (ev.kind === "stream.truncated") {
+            const d = ev.data as unknown as StreamTruncatedData;
+            // honest recovery: backfill everything we missed via REST, then
+            // show the notice so the drop is never invisible
+            void (async () => {
+              let maxSeq = 0;
+              try {
+                const res = await api.events(sessionId, Math.max(0, d.resume_from_seq - 1), 2000);
+                const lastEv = res.events[res.events.length - 1];
+                maxSeq = lastEv && typeof lastEv.seq === "number" ? lastEv.seq : 0;
+                setState((s) => ({ ...s, events: mergeEvents(s.events, res.events) }));
+              } catch { /* re-sync failed; the notice still surfaces */ }
+              if (maxSeq > lastSeqRef.current) lastSeqRef.current = maxSeq;
+              setState((s) => ({
+                ...s,
+                droppedNotice: { dropped: d.dropped_total, resumeFrom: d.resume_from_seq },
+              }));
+            })();
+            return;
+          }
+          if (ev.kind === "session.closed") {
+            serverClosedRef.current = true;
+            setState((s) => ({ ...s, closedNote: "session closed by server — stream ended" }));
+            return;
+          }
+          if (ev.seq !== null) {
+            const seq = ev.seq; // narrowed copy (TS loses narrowing in closures)
+            lastSeqRef.current = seq;
+            setState((s) => ({ ...s, events: mergeEvents(s.events, [ev]), lastSeq: seq }));
+          }
         } catch { /* ignore malformed frame */ }
+      };
+      ws.onclose = () => {
+        if (wsRef.current !== ws) return; // superseded or manual close
+        wsRef.current = null;
+        if (serverClosedRef.current) {
+          patch({ wsStatus: "off" });
+          return;
+        }
+        if (attempt < MAX_WS_ATTEMPTS) {
+          patch({ wsStatus: "down" });
+          const delay = Math.min(500 * 2 ** attempt, 8000);
+          reconnectTimer.current = window.setTimeout(
+            () => openWs(sessionId, lastSeqRef.current, attempt + 1), delay);
+        } else {
+          // WS is best-effort: REST step/episode responses carry the same
+          // events, so degradation is announced, not silent.
+          patch({
+            wsStatus: "down",
+            error: "live stream unavailable after 5 attempts — data still flows via REST; actions will re-sync events",
+          });
+        }
       };
       wsRef.current = ws;
     } catch { /* WS optional — REST responses carry the same events */ }
-  }, []);
+  }, [patch]);
 
   const createSession = useCallback(async (cfg: Partial<SessionConfig>) => {
     patch({ busy: true, error: null, playing: false });
@@ -291,7 +383,13 @@ export function SessionProvider({ children }: { children: ReactNode }): JSX.Elem
       } else {
         const merged = { ...defaultConfig(mode), ...cfg };
         const snap = await api.createSession(merged);
-        setState((s) => ({ ...s, sessionId: snap.session_id, snapshot: snap, events: [], lastSeq: 0, busy: false }));
+        serverClosedRef.current = false;
+        lastSeqRef.current = 0;
+        setState((s) => ({
+          ...s,
+          sessionId: snap.session_id, snapshot: snap, events: [], lastSeq: 0,
+          busy: false, droppedNotice: null, closedNote: null, wsStatus: "connecting",
+        }));
         openWs(snap.session_id, 0);
       }
     } catch (e) {

@@ -146,16 +146,18 @@ The core claim — *Studio visualizes a real TEKA-BRAIN execution through a read
 
 | Command | Result |
 | --- | --- |
-| `TEKA_BRAIN_PATH=<brain> python3 -m pytest backend/tests -q` | **33 passed** (was 28; +5 audit regressions) |
-| `python3 -m pytest backend/tests -q` (no Brain, no `brain-src`) | **19 passed, 14 skipped** (skips are declared Brain-required tests — honest) |
-| `cd frontend && npm ci && npm run build` (includes `tsc -b` strict) | **built clean** — 46 modules, strict TS, no errors |
-| `uvicorn teka_studio.app:app` + curl E2E | health/capabilities REAL mode, session create, step, working-memory, delete — **all OK** |
+| `TEKA_BRAIN_PATH=<brain> python3 -m pytest backend/tests -q` | **52 passed** (33 round-1 + 19 reliability/lifecycle/WS/retention tests added in round 2) |
+| `python3 -m pytest backend/tests -q` (no Brain, no `brain-src`) | **18 passed, 34 skipped** (declared Brain-required skips — honest) |
+| `cd frontend && npm ci && npm run build` (includes `tsc -b` strict) | **built clean** — strict TS, no errors |
+| `bash scripts/smoke.sh` (REAL, uvicorn + curl) | PASSED — lifecycle state, retention fields, 404-after-delete |
+| `SMOKE_MODE=demo bash scripts/smoke.sh` | PASSED — honest demo mode (0/20 probes), 11,298 recorded events |
+| `python3 scripts/perf_probe.py` | measured — see docs/PERFORMANCE.md |
 | Determinism probe | same seed → identical (state, action, reward) sequences; seed 777 diverges |
 | Slip probe | slip 0.0 vs 0.3 → different trajectories |
 | Failure honesty probe | labyrinth, untrained: 10/10 honest timeout failures |
-| Concurrency probe (new test) | 6 threads × `step(1)`: unique monotonic seqs, 8/8 steps landed (pre-fix this crashed with `sqlite3.ProgrammingError`) |
+| Concurrency probes | 6-thread step serialization; 4 concurrent sessions at 518 steps/s aggregate, 0 errors |
 
-**Coverage gaps (acknowledged):** no automated WebSocket test (WS fan-out exercised manually/E2E only); no frontend unit tests (strict-TS build + backend contract tests are the guardrails); no test for JSONL rotation/cleanup; demo-dataset regeneration not wired into CI.
+**Coverage gaps (acknowledged):** no frontend unit tests (strict-TS build + backend contract tests are the guardrails); demo-dataset regeneration not wired into CI; WebSocket tests use the in-process TestClient, not a real browser.
 
 **Reproducibility:** experiment JSON records brain version/release, Python version, platform, full request config, seeds. Same-seed trajectories are bit-identical on one runtime (verified). Cross-machine bit-exactness is not guaranteed (OpenBLAS dispatch) — disclosed in experiment output and docs.
 
@@ -196,3 +198,32 @@ The core claim — *Studio visualizes a real TEKA-BRAIN execution through a read
 ---
 
 *Final standard check: developers can inspect what actually happened, see where each piece of information came from (`origin: brain|adapter`, `derived` flags, per-store confidence definitions), and see exactly what the Brain cannot yet do (custom walls, cue audit, unified confidence, push events, cross-machine replay). The strongest feature of this project — inspectable honesty — survived the audit intact.*
+
+---
+
+# Round 2 (same day, 2026-12-16) — reliability & instrumentation mission
+
+A second engineering pass turned the audit's "recommended improvements" and the
+reliability mandate into implemented, tested behavior. Brain core remained
+byte-identical throughout (verified).
+
+## What changed (all verified by the expanded suite: 52 Brain-present tests)
+
+| Area | Change | Files | Tests |
+| --- | --- | --- | --- |
+| Session lifecycle | explicit states, idempotent close joining in-flight work, use-after-close → 409 (`SessionClosedError`), 429 refusal at the registry cap (no silent eviction), observable cleanup failures (`close_error`, manager `cleanup_failures`), `session.closed` stream frame + clean WS close | `session.py`, `app.py`, `config.py` | `test_reliability.py::TestSessionLifecycle` (states, double-close, 409s, cap refusal, concurrent step/delete, fault-injected close failure, close_all) |
+| WebSocket | `stream.truncated` notice (cumulative `dropped_total`, `resume_from_seq`; queue freezes so the notice is always the last frame read), `stream.synced` gap flag + `oldest_seq`, guaranteed unsubscribe+close, thread-safe subscriber registry | `events.py`, `app.py` | `test_reliability.py::TestWebSocketReliability` (replay/sync/live order, two-client broadcast, 4404, overflow notice, disconnect frees slot, server-initiated close) |
+| Retention | ring-buffer counters (`lifetime_emitted`/`retained`/`dropped_from_buffer`/`oldest_retained_seq`), capped adapter lists with visible discard counters, `retention` + `event_retention` blocks in snapshots & `/metrics`, events endpoint exposes `oldest_seq`/`lifetime_emitted` | `events.py`, `session.py`, `memory_api.py`, `app.py` | `TestRecorderReliability::test_stats_lifetime_vs_retained`, `TestRetentionTransparency` (capped lists, lifetime totals preserved) |
+| Test harness | suite now runs from a bare checkout (latent `backend/backend` sys.path bug found after the editable install disappeared — it had masked the breakage) | `tests/test_studio.py`, `tests/test_reliability.py` | whole suite executed without any pip install |
+| Frontend | WS auto-reconnect (capped backoff, seq-based resync), REST backfill + visible banner on truncation, `session.closed` handling, stream status bar, retention labels, server limits/session stats on Settings | `state/app.tsx`, `components/ui.tsx`, `live/`, `timeline/`, `settings/`, `types.ts` | strict `tsc -b` build clean |
+| Performance | measured probe: step p50 1.21 ms; soak 60 eps → +58 MB (Brain-owned traces); 4 sessions → 518 steps/s; replay 20k events → 4.1 ms; **bottleneck identified**: Brain `get_events` lacks an id cursor (`ORDER BY ts DESC LIMIT 1000` per poll) | `scripts/perf_probe.py`, `docs/PERFORMANCE.md` | run recorded; R13/R14 quantified in RISK_REGISTER |
+| DX | `docs/API_EXAMPLES.md`, `docs/TROUBLESHOOTING.md`, `scripts/smoke.sh` (REAL+DEMO), `docs/RELEASE_NOTES_v0.1.0.md` | docs/, scripts/ | smokes executed: both PASSED |
+
+## Honesty ledger after round 2
+
+Implemented in this round: `stream.truncated`, `session.closed`, lifecycle states,
+retention transparency, events-endpoint re-sync fields. Still planned (unchanged,
+still honest): `unavailable_reason` typed field, `trial.summary` kind, replay UI.
+New documented limitations: Brain `get_events` cursor gap (R13), Brain-owned trace
+memory growth with measured coefficient (R14). Nothing in the UI claims a capability
+the code lacks.

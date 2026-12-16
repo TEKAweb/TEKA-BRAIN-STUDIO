@@ -44,6 +44,16 @@ class StudioSettings:
     max_query_limit: int = 300
     # Hard cap for total episodes in one experiment request.
     max_experiment_episodes: int = 2400
+    # Session lifecycle (mission 3.1): bounded live sessions; creation is
+    # refused (HTTP 429) beyond the cap instead of silently evicting.
+    max_sessions: int = field(default_factory=lambda: _env_int("TEKA_STUDIO_MAX_SESSIONS", 16))
+    # Transparent retention (mission 3.3): adapter-owned per-session lists are
+    # capped; discards are counted and reported in the snapshot and /metrics.
+    session_list_cap: int = field(default_factory=lambda: _env_int("TEKA_STUDIO_SESSION_LIST_CAP", 20000))
+    # Experiments run CPU-bound on real Brain stacks; serialize them (a second
+    # concurrent request gets HTTP 409) instead of oversubscribing the host.
+    max_concurrent_experiments: int = field(
+        default_factory=lambda: _env_int("TEKA_STUDIO_MAX_CONCURRENT_EXPERIMENTS", 1))
     cors_origins: list[str] = field(
         default_factory=lambda: [
             o for o in os.environ.get("TEKA_STUDIO_CORS", "http://localhost:5173").split(",") if o

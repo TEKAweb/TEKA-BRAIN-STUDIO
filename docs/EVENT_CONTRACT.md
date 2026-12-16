@@ -54,6 +54,7 @@
 | `brain.event` | brain | whenever a new `event_log` row appears while polling | verbatim row: `channel`, `event_type`, `level`, `data` |
 | `episode.finished` | adapter | `done` or `max_steps` | `return`, `steps`, `success`, stage timing totals, decision record from `policy.after_episode()` |
 | `session.reset` | adapter | explicit reset | reason |
+| `session.closed` | adapter | session teardown (explicit delete or server shutdown) — emitted BEFORE the recorder closes so live clients see it | `reason` (`"explicit"` / `"server shutdown"`) |
 | ~~`trial.summary`~~ | — | **not implemented in v0.1** — multi-trial results are returned in the REST body of `POST .../trials`, not as events | — |
 
 ## 4. `cognitive.step` payload (the heart)
@@ -113,7 +114,7 @@ Notes:
 | `POST /api/v1/sessions/{id}/episode` | run to the end of the current episode |
 | `POST /api/v1/sessions/{id}/trials` | run `count` full episodes, return summaries |
 | `POST /api/v1/sessions/{id}/reset` | reset env + policy episode state |
-| `GET /api/v1/sessions/{id}/events?since_seq=&kind=&limit=` | buffered events |
+| `GET /api/v1/sessions/{id}/events?since_seq=&kind=&limit=` | buffered events (+ `oldest_seq`, `lifetime_emitted`, `dropped_from_buffer` — honest re-sync support) |
 | `WS /api/v1/sessions/{id}/events/stream` | live event fan-out (JSON envelopes) |
 | `GET /api/v1/sessions/{id}/memory/{episodic,semantic,associations,working,routines,skills,goals}` | memory inspection (typed query params, validated) |
 | `GET /api/v1/sessions/{id}/decisions?limit=&episode=` | decision traces + aggregated source counts |
@@ -123,16 +124,41 @@ Notes:
 
 ## 6. Backpressure & safety
 
-- WebSocket slow-client behavior in v0.1: the per-client queue is bounded; when full, frames for
-  that client are **silently dropped** (counted in `dropped_for_clients`) and the loop never
-  blocks. There is **no** `stream.truncated` frame yet — a client that falls behind must re-sync
-  via `?since_seq=` on the REST endpoint. (A `stream.truncated` notice is planned; see §8.)
-- WS control frames currently emitted: `stream.synced` (after buffer replay) and `stream.ping`
-  (every 15 s of quiet).
+- WebSocket slow-client behavior (implemented 2026-12-16): the per-client queue is
+  bounded; when it is full, the Studio **stops delivering and freezes the queue** for
+  that client, counts the drops, and enqueues a `stream.truncated` control frame that
+  is always the last frame the slow client reads. The notice carries the cumulative
+  `dropped_total` (kept up to date while the client is behind) and `resume_from_seq`
+  (the first seq the client missed) so the client can re-sync via
+  `GET /api/v1/sessions/{id}/events?since_seq=<resume_from_seq>`. The cognitive loop is
+  never blocked by a slow client. The session JSONL file always holds the complete
+  record.
+- WS control frames (`seq: null` — not part of the event sequence):
+  `stream.synced` (after buffer replay; includes `oldest_seq` and a `gap` flag when
+  the requested `since_seq` predates the ring buffer), `stream.ping` (every 15 s of
+  quiet), `stream.truncated` (slow-client notice, §6 above), `session.closed`
+  (followed by a clean server-side close).
 - All query parameters are validated (bounds-capped `limit`s); session ids are server-generated
   UUIDs; the API never accepts filesystem paths from clients.
 - The Studio performs **no network I/O** except listening on its configured host/port; no
   telemetry, no external calls, no embedded third-party scripts.
+
+## 7. Session lifecycle & retention (implemented 2026-12-16)
+
+- `GET /api/v1/sessions` returns ids **plus** per-session lifecycle state
+  (`starting → active → closing → closed | close_failed`) and manager stats
+  (created/rejected/closed totals, cleanup failures with error text).
+- Snapshots carry `state`, `closed_at`, `close_error`, a `retention` block
+  (adapter-list windows: retained vs discarded, with the cap) and `event_retention`
+  (ring-buffer: `lifetime_emitted` vs `retained` vs `dropped_from_buffer`, JSONL line
+  counts). Lifetime totals and retained windows are reported separately — never
+  conflated.
+- Creating beyond the session cap is refused (HTTP 429) with guidance; terminal-state
+  sessions are purged first. The Studio never silently evicts a live session.
+- Operations on a closed session return **409**; deletion waits for in-flight work
+  (per-session serial executor) so a step and a delete can never race the store.
+- `session.closed` is emitted before teardown; WebSocket clients see it, then the
+  socket closes cleanly.
 
 ## 8. Documented-but-not-implemented (honesty ledger, v0.1)
 
@@ -140,5 +166,4 @@ Notes:
 | --- | --- |
 | `unavailable_reason` typed field | planned — missing values are `null`/absent today |
 | `trial.summary` event kind | planned — trial results travel in the REST body today |
-| `stream.truncated` WS frame | planned — slow clients get silent drops + REST re-sync today |
 | Session replay (JSONL re-simulation UI) | proposed (GRIDWORLD_FEASIBILITY §3) — not implemented |

@@ -228,3 +228,38 @@ export function srcTone(source: string): "blue" | "amber" | "ok" | "violet" | un
   if (source.includes("explore") || source.includes("fallback") || source.includes("wm_")) return "blue";
   return undefined;
 }
+
+/** Stream reliability bar (mission 3.2): live WS status, drop notices, and
+ * server-initiated close — every degraded state is announced, never silent.
+ * Renders null when everything is healthy. */
+export function StreamStatusBar({ wsStatus, dropped, closedNote }: {
+  wsStatus: "off" | "connecting" | "live" | "down";
+  dropped: { dropped: number; resumeFrom: number } | null;
+  closedNote: string | null;
+}): JSX.Element | null {
+  if (wsStatus === "live" && !dropped && !closedNote) return null;
+  return (
+    <div className="row wrap" style={{ gap: 8, alignItems: "center" }} role="status">
+      {wsStatus !== "live" && (
+        <Badge
+          tone={wsStatus === "down" ? "amber" : "blue"}
+          pulse={wsStatus === "connecting"}
+          title="The WebSocket is best-effort; REST step/episode responses carry the same events."
+        >
+          {wsStatus === "connecting" ? "stream connecting…"
+            : wsStatus === "down" ? "stream offline — REST sync active (reconnecting…)"
+            : "stream off"}
+        </Badge>
+      )}
+      {dropped !== null && (
+        <Badge
+          tone="amber"
+          title={`The server dropped ${dropped.dropped} frames for this slow client. They were re-fetched via the REST events endpoint (resume_from_seq=${dropped.resumeFrom}); the session JSONL file always keeps the complete record.`}
+        >
+          ⚠ {dropped.dropped} events dropped for this client — recovered via REST (resume from seq {dropped.resumeFrom}); full record in session JSONL
+        </Badge>
+      )}
+      {closedNote !== null && <Badge tone="amber">{closedNote}</Badge>}
+    </div>
+  );
+}

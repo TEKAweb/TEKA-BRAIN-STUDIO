@@ -126,7 +126,7 @@ export default function DecisionInspectorPage(): JSX.Element {
         </div>
       </Panel>
 
-      {selected && <DecisionAnatomy data={selected.data} seq={selected.seq} episode={selected.episode ?? 0} step={selected.step ?? 0} derived={selected.derived === true} />}
+      {selected && <DecisionAnatomy data={selected.data} seq={selected.seq ?? 0} episode={selected.episode ?? 0} step={selected.step ?? 0} derived={selected.derived === true} />}
     </div>
   );
 }

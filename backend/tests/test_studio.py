@@ -13,8 +13,8 @@ from pathlib import Path
 
 import pytest
 
-REPO = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(REPO / "backend"))
+REPO = Path(__file__).resolve().parents[1]  # .../backend  (suite must run from a
+sys.path.insert(0, str(REPO))               # bare checkout, no pip install needed)
 
 from teka_studio.brain_loader import load_brain  # noqa: E402
 from teka_studio.config import StudioSettings  # noqa: E402
